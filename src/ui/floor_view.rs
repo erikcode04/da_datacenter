@@ -1,0 +1,479 @@
+use std::time::Instant;
+
+use crate::{
+    app::CameraState,
+    sim::{Direction as Facing, RackId, Tile, WorldState},
+};
+use ratatui::{
+    Frame,
+    layout::{Constraint, Direction, Layout, Rect},
+    style::{Color, Modifier, Style},
+    text::Line,
+    widgets::{Block, Borders, Paragraph},
+};
+
+const TILE_WIDTH: usize = 8;
+const TILE_HEIGHT: usize = 4;
+const HOT_TEMPERATURE: u8 = 80;
+const OUTLINE: Color = Color::Rgb(18, 20, 28);
+const FLOOR_A: Color = Color::Rgb(42, 48, 60);
+const FLOOR_B: Color = Color::Rgb(48, 55, 68);
+const GROUT: Color = Color::Rgb(32, 36, 46);
+const COLD: Color = Color::Rgb(45, 72, 95);
+const HOT: Color = Color::Rgb(78, 52, 48);
+const WALL_TOP: Color = Color::Rgb(110, 118, 132);
+const WALL: Color = Color::Rgb(76, 82, 94);
+const WALL_SHADOW: Color = Color::Rgb(28, 32, 40);
+const RACK_BODY: Color = Color::Rgb(35, 39, 48);
+const GOOD: Color = Color::Rgb(99, 195, 129);
+const WARNING: Color = Color::Rgb(239, 191, 81);
+const ERROR: Color = Color::Rgb(235, 97, 88);
+const CYAN: Color = Color::Rgb(105, 220, 218);
+const LIGHT_BLUE: Color = Color::Rgb(180, 215, 235);
+
+pub fn render(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut CameraState) {
+    let [header, main, footer] = Layout::default()
+        .direction(Direction::Vertical)
+        .constraints([
+            Constraint::Length(3),
+            Constraint::Min(0),
+            Constraint::Length(1),
+        ])
+        .areas(area);
+    let [map, overview] = Layout::default()
+        .direction(Direction::Horizontal)
+        .constraints([Constraint::Percentage(70), Constraint::Percentage(30)])
+        .areas(main);
+
+    frame.render_widget(
+        Paragraph::new(
+            "◈ DWARF-RACK MONITOR v2.6 | CLUSTER: SE-KATRINEHOLM-01 | LÄGE: GOLVÖVERSIKT",
+        )
+        .block(Block::default().borders(Borders::ALL)),
+        header,
+    );
+    render_map(frame, map, world, camera);
+    render_overview(frame, overview, world);
+    frame.render_widget(
+        Paragraph::new("[WASD/Pilar] Gå  [E] Inspektera rack  [Q] Avsluta"),
+        footer,
+    );
+}
+
+fn camera_axis(
+    current: f64,
+    target: usize,
+    player: usize,
+    visible: usize,
+    total: usize,
+    alpha: f64,
+) -> f64 {
+    let max = total.saturating_sub(visible);
+    let eased = current + (target as f64 - current) * alpha;
+    // Keep the entire player tile visible even if input arrives faster than the camera.
+    let min_visible = player
+        .saturating_add(if total == 0 { 0 } else { 1 })
+        .saturating_sub(visible);
+    eased.clamp(min_visible.min(max) as f64, player.min(max) as f64)
+}
+
+fn render_map(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut CameraState) {
+    let block = Block::default()
+        .title(" DATACENTERGOLV (ROW-A) ")
+        .borders(Borders::ALL)
+        .border_style(Style::default().fg(WALL_TOP));
+    let inner = block.inner(area);
+    frame.render_widget(block, area);
+    if inner.width == 0 || inner.height == 0 {
+        return;
+    }
+
+    let width = usize::from(inner.width);
+    let height = usize::from(inner.height);
+    let map_width = world.floor.width.saturating_mul(TILE_WIDTH);
+    let map_height = world.floor.height.saturating_mul(TILE_HEIGHT);
+    let player_x = world.player.x.saturating_mul(TILE_WIDTH);
+    let player_y = world.player.y.saturating_mul(TILE_HEIGHT);
+    let target_x = player_x
+        .saturating_add(TILE_WIDTH / 2)
+        .saturating_sub(width / 2)
+        .min(map_width.saturating_sub(width));
+    let target_y = player_y
+        .saturating_add(TILE_HEIGHT / 2)
+        .saturating_sub(height / 2)
+        .min(map_height.saturating_sub(height));
+    let now = Instant::now();
+    let start = *camera.animation_start.get_or_insert(now);
+    let phase = (now.duration_since(start).as_millis() / 400) % 2 == 0;
+    if let Some(last) = camera.last_frame {
+        let alpha = 1.0 - (-12.0 * now.duration_since(last).as_secs_f64()).exp();
+        camera.x = camera_axis(
+            camera.x,
+            target_x,
+            player_x + TILE_WIDTH - 1,
+            width,
+            map_width,
+            alpha,
+        )
+        .min(player_x as f64);
+        camera.y = camera_axis(
+            camera.y,
+            target_y,
+            player_y + TILE_HEIGHT - 1,
+            height,
+            map_height,
+            alpha,
+        )
+        .min(player_y as f64);
+    } else {
+        camera.x = target_x as f64;
+        camera.y = target_y as f64;
+    }
+    camera.last_frame = Some(now);
+    let offset_x = camera.x.round() as usize;
+    let offset_y = camera.y.round() as usize;
+    let padding_x = width.saturating_sub(map_width) / 2;
+    let padding_y = height.saturating_sub(map_height) / 2;
+    let target = world.interactable_in_front();
+    let buffer = frame.buffer_mut();
+
+    for sy in 0..height {
+        for sx in 0..width {
+            let map_pos = sx
+                .checked_sub(padding_x)
+                .zip(sy.checked_sub(padding_y))
+                .map(|(x, y)| (x + offset_x, y + offset_y))
+                .filter(|&(x, y)| x < map_width && y < map_height);
+            let cell = &mut buffer[(inner.x + sx as u16, inner.y + sy as u16)];
+            if let Some((mx, my)) = map_pos {
+                let tx = mx / TILE_WIDTH;
+                let ty = my / TILE_HEIGHT;
+                let px = mx % TILE_WIDTH;
+                let py = (my % TILE_HEIGHT) * 2;
+                let top = pixel(world, tx, ty, px, py, phase);
+                let bottom = pixel(world, tx, ty, px, py + 1, phase);
+                cell.set_symbol("▀").set_fg(top).set_bg(bottom);
+
+                if let Some(Tile::Rack(id)) = world.floor.tile(tx, ty) {
+                    if py == 4 && (2..5).contains(&px) {
+                        let label = rack_label(world, id);
+                        cell.set_char(label.as_bytes()[px - 2] as char)
+                            .set_fg(LIGHT_BLUE)
+                            .set_bg(RACK_BODY);
+                    }
+                }
+                if target.is_some() && (tx, ty) == (world.player.x, world.player.y) {
+                    let corner = match (px, py) {
+                        (0, 0) => Some('┌'),
+                        (7, 0) => Some('┐'),
+                        (0, 6) => Some('└'),
+                        (7, 6) => Some('┘'),
+                        _ => None,
+                    };
+                    if let Some(corner) = corner {
+                        cell.set_char(corner)
+                            .set_fg(WARNING)
+                            .set_bg(floor_pixel(world, tx, ty, px, py));
+                    }
+                }
+            } else {
+                let color = wall_pixel(sx % 8, (sy * 2) % 8);
+                let lower = wall_pixel(sx % 8, (sy * 2 + 1) % 8);
+                cell.set_symbol("▀").set_fg(color).set_bg(lower);
+            }
+        }
+    }
+}
+
+fn wall_pixel(x: usize, y: usize) -> Color {
+    match y {
+        0 => WALL_TOP,
+        1..=5 if (x + y * 3) % 7 == 0 => WALL_TOP,
+        1..=5 => WALL,
+        _ => WALL_SHADOW,
+    }
+}
+
+fn floor_pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize) -> Color {
+    if px == 0 || py == 0 {
+        return GROUT;
+    }
+    let cold = y
+        .checked_sub(1)
+        .and_then(|row| world.floor.tile(x, row))
+        .is_some_and(|tile| matches!(tile, Tile::Rack(_)));
+    let hot = y
+        .checked_add(1)
+        .and_then(|row| world.floor.tile(x, row))
+        .is_some_and(|tile| matches!(tile, Tile::Rack(_)));
+    if cold && (px == 2 || px == 5) && (py == 2 || py == 4 || py == 6) {
+        return GROUT;
+    }
+    if cold {
+        COLD
+    } else if hot {
+        HOT
+    } else if (x + y) % 2 == 0 {
+        FLOOR_A
+    } else {
+        FLOOR_B
+    }
+}
+
+fn pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize, phase: bool) -> Color {
+    let base = floor_pixel(world, x, y, px, py);
+    let tile = world.floor.tile(x, y);
+    if (x, y) == (world.player.x, world.player.y) {
+        let east = [
+            "..OYYO..", ".OYYYYO.", ".OSSSOOY", ".OSSKSO.", ".OBVVBO.", ".OBVVBO.", "..OPPO..",
+            ".OO..OO.",
+        ];
+        let face = match world.player.facing {
+            Facing::South => [
+                "..OYYO..", ".OYYYYO.", ".OSSSSO.", ".OSKSKO.", ".OBVVBO.", ".OBVVBO.", "..OPPO..",
+                ".OO..OO.",
+            ],
+            Facing::North => [
+                "..OYYO..", ".OYYYYO.", ".ODDDDO.", ".ODDDDO.", ".OBBBBO.", ".OBPPBO.", "..OPPO..",
+                ".OO..OO.",
+            ],
+            Facing::East | Facing::West => east,
+        };
+        let sx = if world.player.facing == Facing::West {
+            7 - px
+        } else {
+            px
+        };
+        return match face[py].as_bytes()[sx] {
+            b'O' | b'K' => OUTLINE,
+            b'Y' => Color::Rgb(246, 192, 73),
+            b'S' => Color::Rgb(224, 172, 132),
+            b'B' => Color::Rgb(44, 80, 110),
+            b'V' => Color::Rgb(238, 137, 64),
+            b'P' | b'D' => Color::Rgb(35, 51, 72),
+            _ if py == 7 && (1..=6).contains(&px) => WALL_SHADOW,
+            _ => base,
+        };
+    }
+    match tile {
+        Some(Tile::Wall) => wall_pixel(px, py),
+        Some(Tile::Rack(id)) => {
+            let rows = [
+                "OOCCCCOO", "OSSSSSSO", "OSDDDDSO", "OSLLLLSO", "OSDDDDSO", "OSLLLLSO", "OSDDDDSO",
+                ".OOOOOO.",
+            ];
+            match rows[py].as_bytes()[px] {
+                b'O' => OUTLINE,
+                b'C' => RACK_BODY,
+                b'S' => rack_color(world, id),
+                b'D' => Color::Rgb(45, 61, 71),
+                b'L' if (px + py + usize::from(phase)) % 3 == 0 => CYAN,
+                b'L' => GOOD,
+                _ => base,
+            }
+        }
+        Some(Tile::CracUnit) => {
+            let rows = [
+                ".OOOOOO.", "OBBBBBBO", "OBDDDBBO", "OBDDBBBO", "OBBBBBBO", "OBDBDBBO", ".OOOOOO.",
+                ".A.W.A..",
+            ];
+            match rows[py].as_bytes()[px] {
+                b'O' => OUTLINE,
+                b'B' => LIGHT_BLUE,
+                b'D' => Color::Rgb(63, 94, 112),
+                b'A' if phase => CYAN,
+                b'W' if !phase => CYAN,
+                _ => base,
+            }
+        }
+        Some(Tile::Floor) => base,
+        None => ERROR,
+    }
+}
+
+fn rack_label(world: &WorldState, id: RackId) -> String {
+    world
+        .racks
+        .iter()
+        .position(|rack| rack.id == id)
+        .and_then(|index| (index < 99).then_some(format!("R{:02}", index + 1)))
+        .unwrap_or_else(|| "R??".to_string())
+}
+
+fn rack_color(world: &WorldState, id: RackId) -> Color {
+    if !world.racks.iter().any(|rack| rack.id == id) {
+        return ERROR;
+    }
+    let mut nodes = world
+        .nodes
+        .iter()
+        .filter(|node| node.rack_id == id)
+        .peekable();
+    if nodes.peek().is_none() {
+        return WALL;
+    }
+    let mut color = GOOD;
+    for node in nodes {
+        if node.temperature_celsius >= HOT_TEMPERATURE {
+            return ERROR;
+        }
+        if !node.powered_on {
+            color = WARNING;
+        }
+    }
+    color
+}
+
+fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
+    let warnings = world
+        .nodes
+        .iter()
+        .filter(|node| !node.powered_on || node.temperature_celsius >= HOT_TEMPERATURE)
+        .count();
+    let mut lines = vec![
+        Line::from("OMRÅDESSTATUS"),
+        Line::from("Rumstemp: ej simulerad"),
+        Line::from("Effekt: ej simulerad"),
+        Line::from("PUE: ej simulerat"),
+        Line::from(format!("Noder med varning: {warnings}")),
+        Line::from(""),
+        Line::from(format!(
+            "Pos: {}, {} | {}",
+            world.player.x,
+            world.player.y,
+            world.player.facing.label()
+        )),
+        Line::from(""),
+        Line::from("FRAMFÖR DIG"),
+    ];
+    let in_front = world
+        .player
+        .facing
+        .adjacent(world.player.x, world.player.y)
+        .and_then(|(x, y)| world.floor.tile(x, y));
+    match in_front {
+        Some(Tile::Rack(id)) => {
+            if let Some(rack) = world.racks.iter().find(|rack| rack.id == id) {
+                let nodes: Vec<_> = world
+                    .nodes
+                    .iter()
+                    .filter(|node| node.rack_id == id)
+                    .collect();
+                let on = nodes.iter().filter(|node| node.powered_on).count();
+                let max_temp = nodes.iter().map(|node| node.temperature_celsius).max();
+                lines.push(Line::from(format!("{} | {}U", rack.name, rack.total_units)));
+                lines.push(Line::from(format!(
+                    "{} noder | {} ON / {} OFF",
+                    nodes.len(),
+                    on,
+                    nodes.len() - on
+                )));
+                lines.push(Line::from(
+                    max_temp
+                        .map(|temp| format!("Max temp: {temp}°C"))
+                        .unwrap_or_else(|| "Max temp: --".to_string()),
+                ));
+                lines.push(Line::styled(
+                    "[E] Öppna rack-konsol",
+                    Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                lines.push(Line::from("Okänt rack"));
+            }
+        }
+        Some(Tile::CracUnit) => {
+            lines.push(Line::from("CRAC-kylenhet"));
+            lines.push(Line::from("Kylning ej simulerad"));
+        }
+        _ => lines.push(Line::from("Inget objekt")),
+    }
+    lines.extend([
+        Line::from(""),
+        Line::from("Grön/gul/röd: rack"),
+        Line::from("Blå: CRAC"),
+    ]);
+    frame.render_widget(
+        Paragraph::new(lines).block(
+            Block::default()
+                .title(" SITUATIONSÖVERSIKT & INSPEKTION ")
+                .borders(Borders::ALL),
+        ),
+        area,
+    );
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn sprites_have_distinct_directions_and_animated_details() {
+        let mut world = WorldState::demo();
+        let mut directions = Vec::new();
+        for direction in [Facing::North, Facing::South, Facing::East, Facing::West] {
+            world.player.facing = direction;
+            let pixels: Vec<_> = (0..8)
+                .flat_map(|y| (0..8).map(move |x| (x, y)))
+                .map(|(x, y)| pixel(&world, world.player.x, world.player.y, x, y, true))
+                .collect();
+            assert!(!directions.contains(&pixels));
+            directions.push(pixels);
+        }
+        assert_ne!(
+            pixel(&world, 5, 3, 2, 3, true),
+            pixel(&world, 5, 3, 2, 3, false)
+        );
+        assert_ne!(
+            pixel(&world, 2, 1, 1, 7, true),
+            pixel(&world, 2, 1, 1, 7, false)
+        );
+    }
+
+    #[test]
+    fn floor_uses_hot_and_cold_aisle_colors() {
+        let world = WorldState::demo();
+        assert_eq!(floor_pixel(&world, 5, 2, 3, 3), HOT);
+        assert_eq!(floor_pixel(&world, 5, 4, 3, 3), COLD);
+        assert_eq!(floor_pixel(&world, 5, 4, 2, 2), GROUT);
+    }
+
+    #[test]
+    fn renders_eight_by_eight_pixels_with_half_block_color_pairs() {
+        let world = WorldState::demo();
+        let mut camera = CameraState::default();
+        let mut terminal = Terminal::new(TestBackend::new(162, 50)).unwrap();
+        terminal
+            .draw(|frame| render_map(frame, frame.area(), &world, &mut camera))
+            .unwrap();
+        let buffer = terminal.backend().buffer();
+        // The entire 160x48-character map is centered in this 160x48 inner area.
+        let cell = &buffer[(1 + 5 * 8 + 2, 1 + 4 * 4 + 1)];
+        assert_eq!(cell.symbol(), "▀");
+        assert_eq!(cell.fg, pixel(&world, 5, 4, 2, 2, true));
+        assert_eq!(cell.bg, pixel(&world, 5, 4, 2, 3, true));
+        assert_ne!(cell.fg, cell.bg);
+        let rack_label = &buffer[(1 + 5 * 8 + 2, 1 + 3 * 4 + 2)];
+        assert_eq!(rack_label.symbol(), "R");
+    }
+
+    #[test]
+    fn camera_eases_and_keeps_player_visible() {
+        assert_eq!(camera_axis(20.0, 12, 31, 24, 160, 0.5), 16.0);
+        assert_eq!(camera_axis(0.0, 40, 47, 24, 160, 0.1), 24.0);
+    }
+
+    #[test]
+    fn oversized_viewport_is_filled_with_wall_texture() {
+        let world = WorldState::demo();
+        let mut camera = CameraState::default();
+        let mut terminal = Terminal::new(TestBackend::new(180, 60)).unwrap();
+        terminal
+            .draw(|frame| render_map(frame, frame.area(), &world, &mut camera))
+            .unwrap();
+        let cell = &terminal.backend().buffer()[(1, 1)];
+        assert_eq!(cell.symbol(), "▀");
+        assert_eq!(cell.fg, WALL_TOP);
+        assert_eq!(cell.bg, WALL);
+    }
+}
