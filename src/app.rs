@@ -1,7 +1,9 @@
 use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
 use std::time::Instant;
 
-use crate::sim::{Direction, RackId, WorldState};
+use crate::sim::{
+    CableType, CoolingId, Direction, IpConfig, PortId, RackId, RepairAction, WorldState,
+};
 
 #[derive(Debug, Default)]
 pub enum AppMode {
@@ -11,12 +13,55 @@ pub enum AppMode {
         rack_id: RackId,
         selected_node_index: usize,
     },
+    InspectCooling {
+        cooling_id: CoolingId,
+    },
+    Network {
+        rack_id: RackId,
+        selected_node_index: usize,
+    },
+    Repair {
+        rack_id: RackId,
+        selected_node_index: usize,
+    },
+}
+
+#[derive(Debug)]
+pub struct NetworkUi {
+    pub selected: usize,
+    pub source: Option<PortId>,
+    pub cable_type: CableType,
+    pub neat: bool,
+    pub message: String,
+    pub ip_input: Option<String>,
+    pub ping_source: Option<PortId>,
+}
+
+impl Default for NetworkUi {
+    fn default() -> Self {
+        Self {
+            selected: 0,
+            source: None,
+            cable_type: CableType::MmfOm4,
+            neat: true,
+            message: String::new(),
+            ip_input: None,
+            ping_source: None,
+        }
+    }
 }
 
 #[derive(Debug, Default)]
 pub struct AppState {
     pub mode: AppMode,
     pub camera: CameraState,
+    pub rack_scroll: Option<usize>,
+    pub network: NetworkUi,
+    pub repair_selected: usize,
+    pub repair_message: String,
+    pub repair_confirm: Option<RepairAction>,
+    pub notice: Option<String>,
+    pub confirm_load: bool,
 }
 
 #[derive(Debug, Default)]
@@ -32,6 +77,89 @@ impl AppState {
         if key.kind == KeyEventKind::Release {
             return false;
         }
+        if key.code == KeyCode::F(5) {
+            self.confirm_load = false;
+            self.notice = Some(match world.save_to_disk() {
+                Ok(path) => format!("Sparat: {}", path.display()),
+                Err(error) => format!("Kunde inte spara: {error:#}"),
+            });
+            return false;
+        }
+        if key.code == KeyCode::F(9) {
+            if self.confirm_load {
+                match WorldState::load_from_disk() {
+                    Ok(loaded) => {
+                        *world = loaded;
+                        *self = Self::default();
+                        self.notice = Some("Spelet laddades.".into());
+                    }
+                    Err(error) => {
+                        self.confirm_load = false;
+                        self.notice = Some(format!("Kunde inte ladda: {error:#}"));
+                    }
+                }
+            } else {
+                self.confirm_load = true;
+                self.notice = Some(
+                    "Tryck F9 igen för att ersätta det aktuella spelet; annan tangent avbryter."
+                        .into(),
+                );
+            }
+            return false;
+        }
+        self.confirm_load = false;
+        self.notice = None;
+        if self.network.ip_input.is_some() && matches!(self.mode, AppMode::Network { .. }) {
+            match key.code {
+                KeyCode::Esc => {
+                    self.network.ip_input = None;
+                    self.network.message = "IP-konfiguration avbruten.".into();
+                }
+                KeyCode::Backspace => {
+                    if let Some(input) = &mut self.network.ip_input {
+                        input.pop();
+                    }
+                }
+                KeyCode::Char('u')
+                    if key
+                        .modifiers
+                        .contains(crossterm::event::KeyModifiers::CONTROL) =>
+                {
+                    if let Some(input) = &mut self.network.ip_input {
+                        input.clear();
+                    }
+                }
+                KeyCode::Char(c) => {
+                    if let Some(input) = &mut self.network.ip_input {
+                        input.push(c);
+                    }
+                }
+                KeyCode::Enter => {
+                    let input = self.network.ip_input.as_deref().unwrap_or("");
+                    let parsed = parse_ip_config(input);
+                    let id = world.ports().nth(self.network.selected).map(|port| port.id);
+                    let result = parsed.and_then(|config| {
+                        id.ok_or_else(|| "Porten finns inte".to_string())
+                            .and_then(|id| {
+                                world
+                                    .configure_port_ip(id, config)
+                                    .map_err(|error| error.to_string())
+                            })
+                    });
+                    match result {
+                        Ok(()) => {
+                            self.network.ip_input = None;
+                            self.network.message = "IP-konfiguration sparad.".into();
+                        }
+                        Err(error) => {
+                            self.network.message = format!("Ogiltig IP-konfiguration: {error}")
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
         if matches!(key.code, KeyCode::Char('q' | 'Q')) {
             return true;
         }
@@ -44,10 +172,13 @@ impl AppState {
                 KeyCode::Right | KeyCode::Char('d' | 'D') => world.try_move_player(Direction::East),
                 KeyCode::Char('e' | 'E') => {
                     if let Some(rack_id) = world.interactable_in_front() {
+                        self.rack_scroll = None;
                         self.mode = AppMode::Inspect {
                             rack_id,
                             selected_node_index: 0,
                         };
+                    } else if let Some(cooling_id) = world.cooling_in_front() {
+                        self.mode = AppMode::InspectCooling { cooling_id };
                     }
                 }
                 _ => {}
@@ -56,30 +187,318 @@ impl AppState {
                 rack_id,
                 selected_node_index,
             } => {
-                let count = world
-                    .nodes
-                    .iter()
-                    .filter(|node| node.rack_id == *rack_id)
-                    .count();
+                let count = world.rack_nodes(*rack_id).len();
                 match key.code {
                     KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('e' | 'E') => {
                         self.mode = AppMode::Default;
                     }
                     KeyCode::Down | KeyCode::Char('j') if count > 0 => {
                         *selected_node_index = (*selected_node_index + 1) % count;
+                        self.rack_scroll = None;
                     }
                     KeyCode::Up | KeyCode::Char('k') if count > 0 => {
                         *selected_node_index =
                             selected_node_index.checked_sub(1).unwrap_or(count - 1);
+                        self.rack_scroll = None;
+                    }
+                    KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
+                        if let Some(rack) = world.racks.iter().find(|rack| rack.id == *rack_id) {
+                            let selected_id = world
+                                .rack_nodes(*rack_id)
+                                .get(*selected_node_index)
+                                .map(|node| node.id);
+                            let selected_row = selected_id
+                                .and_then(|id| {
+                                    rack.slots.iter().rposition(|slot| {
+                                        matches!(slot, crate::sim::RackSlot::Occupied {
+                                    device_id: crate::sim::DeviceId::Server(other), ..
+                                } if *other == id)
+                                    })
+                                })
+                                .map(|top| rack.slots.len().saturating_sub(top + 1))
+                                .unwrap_or(0);
+                            let current =
+                                self.rack_scroll.unwrap_or(selected_row.saturating_sub(5));
+                            self.rack_scroll = Some(match key.code {
+                                KeyCode::PageUp => current.saturating_sub(8),
+                                KeyCode::PageDown => current.saturating_add(8),
+                                KeyCode::Home => 0,
+                                KeyCode::End => rack.slots.len().saturating_sub(1),
+                                _ => current,
+                            });
+                        }
                     }
                     KeyCode::Char(' ') => {
-                        if let Some(node) = world
-                            .nodes
-                            .iter_mut()
-                            .filter(|node| node.rack_id == *rack_id)
-                            .nth(*selected_node_index)
-                        {
-                            node.powered_on = !node.powered_on;
+                        world.toggle_server_power(*rack_id, *selected_node_index);
+                    }
+                    KeyCode::Char('n' | 'N') => {
+                        let node = world
+                            .rack_nodes(*rack_id)
+                            .get(*selected_node_index)
+                            .map(|node| node.id);
+                        self.network = NetworkUi::default();
+                        self.network.selected = world
+                            .ports()
+                            .position(|port| {
+                                Some(port.id.owner) == node.map(crate::sim::DeviceId::Server)
+                                    && matches!(port.id.kind, crate::sim::PortKind::Nic(_))
+                            })
+                            .unwrap_or(0);
+                        self.mode = AppMode::Network {
+                            rack_id: *rack_id,
+                            selected_node_index: *selected_node_index,
+                        };
+                    }
+                    KeyCode::Char('b' | 'B') => {
+                        self.repair_selected = 0;
+                        self.repair_message.clear();
+                        self.repair_confirm = None;
+                        self.mode = AppMode::Repair {
+                            rack_id: *rack_id,
+                            selected_node_index: *selected_node_index,
+                        };
+                    }
+                    _ => {}
+                }
+            }
+            AppMode::InspectCooling { cooling_id } => match key.code {
+                KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('e' | 'E') => {
+                    self.mode = AppMode::Default;
+                }
+                code => {
+                    if let Some(unit) = world
+                        .cooling_units
+                        .iter_mut()
+                        .find(|unit| unit.id == *cooling_id)
+                    {
+                        match code {
+                            KeyCode::Up => {
+                                unit.target_supply_temp_c =
+                                    (unit.target_supply_temp_c + 1.0).min(28.0)
+                            }
+                            KeyCode::Down => {
+                                unit.target_supply_temp_c =
+                                    (unit.target_supply_temp_c - 1.0).max(14.0)
+                            }
+                            KeyCode::Right => {
+                                unit.fan_speed_pct = (unit.fan_speed_pct + 5.0).min(100.0)
+                            }
+                            KeyCode::Left => {
+                                unit.fan_speed_pct = (unit.fan_speed_pct - 5.0).max(0.0)
+                            }
+                            KeyCode::Char('r' | 'R') => unit.filter_clog_pct = 0.0,
+                            _ => {}
+                        }
+                    }
+                }
+            },
+            AppMode::Network {
+                rack_id,
+                selected_node_index,
+            } => {
+                let ports: Vec<_> = world.ports().map(|port| port.id).collect();
+                let selected = ports.get(self.network.selected).copied();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Backspace => {
+                        self.network.source = None;
+                        self.mode = AppMode::Inspect {
+                            rack_id: *rack_id,
+                            selected_node_index: *selected_node_index,
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if !ports.is_empty() => {
+                        self.network.selected = (self.network.selected + 1) % ports.len()
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if !ports.is_empty() => {
+                        self.network.selected = self
+                            .network
+                            .selected
+                            .checked_sub(1)
+                            .unwrap_or(ports.len() - 1)
+                    }
+                    KeyCode::Char('t' | 'T') => {
+                        self.network.cable_type = self.network.cable_type.next()
+                    }
+                    KeyCode::Char('r' | 'R') => self.network.neat = !self.network.neat,
+                    KeyCode::Enter => {
+                        if let Some(id) = selected {
+                            if let Some(source) = self.network.source {
+                                match world.connect_with_spare(
+                                    source,
+                                    id,
+                                    self.network.cable_type,
+                                    self.network.neat,
+                                ) {
+                                    Ok(_) => {
+                                        self.network.source = None;
+                                        self.network.message = "Kabel ansluten.".into();
+                                    }
+                                    Err(error) => {
+                                        self.network.message =
+                                            format!("Kunde inte ansluta: {error}")
+                                    }
+                                }
+                            } else if world
+                                .port(id)
+                                .is_some_and(|port| port.connected_cable.is_some())
+                            {
+                                self.network.message = "Porten är redan ansluten.".into();
+                            } else {
+                                self.network.source = Some(id);
+                                self.network.message = "Välj andra änden och tryck Enter.".into();
+                            }
+                        }
+                    }
+                    KeyCode::Char('z' | 'Z') => {
+                        self.network.source = None;
+                        self.network.ping_source = None;
+                        self.network.message = "Val av kabelände avbrutet.".into();
+                    }
+                    KeyCode::Char('g' | 'G') => {
+                        if let Some(id) = selected {
+                            self.network.message = match world.replace_transceiver(id) {
+                                Ok(()) => "Transceiver utbytt.".into(),
+                                Err(error) => format!("Byte misslyckades: {error}"),
+                            };
+                        }
+                    }
+                    KeyCode::Char('i' | 'I') => {
+                        if let Some(id) = selected {
+                            self.network.ip_input = Some(
+                                world
+                                    .port(id)
+                                    .and_then(|port| port.ip_config.as_ref())
+                                    .map(|ip| {
+                                        format!(
+                                            "{}/{},{},{}",
+                                            ip.address,
+                                            ip.cidr,
+                                            ip.vlan.map(|v| v.to_string()).unwrap_or_default(),
+                                            ip.gateway.as_deref().unwrap_or("")
+                                        )
+                                    })
+                                    .unwrap_or_default(),
+                            );
+                            self.network.message =
+                                "IP/CIDR,VLAN,GATEWAY (gateway kan utelämnas)".into();
+                        }
+                    }
+                    KeyCode::Char('p' | 'P') => {
+                        if let Some(id) = selected {
+                            if let Some(source) = self.network.ping_source.take() {
+                                self.network.message = match world.ping(source, id) {
+                                    Ok(result) => {
+                                        let route = result.paths[result.selected]
+                                            .iter()
+                                            .filter_map(|sid| {
+                                                world
+                                                    .switches
+                                                    .iter()
+                                                    .find(|sw| sw.id == *sid)
+                                                    .map(|sw| sw.hostname.as_str())
+                                            })
+                                            .collect::<Vec<_>>()
+                                            .join(" → ");
+                                        format!(
+                                            "PING OK: {} ({} ECMP-vägar)",
+                                            if route.is_empty() { "direkt" } else { &route },
+                                            result.paths.len()
+                                        )
+                                    }
+                                    Err(error) => format!("PING MISSLYCKADES: {error}"),
+                                };
+                            } else {
+                                self.network.ping_source = Some(id);
+                                self.network.message = "Välj målport och tryck P.".into();
+                            }
+                        }
+                    }
+                    KeyCode::Char('x' | 'X' | 'c' | 'C' | 'a' | 'A' | 'v' | 'V') => {
+                        if let Some(id) = selected {
+                            let (result, message) = match key.code {
+                                KeyCode::Char('x' | 'X') => {
+                                    (world.disconnect_port(id), "Kabel frånkopplad.")
+                                }
+                                KeyCode::Char('c' | 'C') => {
+                                    (world.clean_fiber(id), "Fibern rengjord.")
+                                }
+                                KeyCode::Char('v' | 'V') => {
+                                    (world.toggle_cable_routing(id), "Kabeldragningen ändrad.")
+                                }
+                                _ => (world.toggle_port_admin(id), "Portens adminstatus ändrad."),
+                            };
+                            self.network.message = match result {
+                                Ok(()) => message.into(),
+                                Err(error) => format!("Åtgärden misslyckades: {error}"),
+                            };
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            AppMode::Repair {
+                rack_id,
+                selected_node_index,
+            } => {
+                let options = world.repair_options(*rack_id, *selected_node_index);
+                let selected = options.get(self.repair_selected).copied();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Backspace => {
+                        self.repair_confirm = None;
+                        self.mode = AppMode::Inspect {
+                            rack_id: *rack_id,
+                            selected_node_index: *selected_node_index,
+                        };
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if !options.is_empty() => {
+                        self.repair_selected = (self.repair_selected + 1) % options.len();
+                        self.repair_confirm = None;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if !options.is_empty() => {
+                        self.repair_selected = self
+                            .repair_selected
+                            .checked_sub(1)
+                            .unwrap_or(options.len() - 1);
+                        self.repair_confirm = None;
+                    }
+                    KeyCode::Char('w' | 'W') => {
+                        world.player_gear.esd_wrist_strap_equipped =
+                            !world.player_gear.esd_wrist_strap_equipped;
+                        self.repair_confirm = None;
+                        self.repair_message = format!(
+                            "ESD-armband: {}",
+                            if world.player_gear.esd_wrist_strap_equipped {
+                                "på"
+                            } else {
+                                "av"
+                            }
+                        );
+                    }
+                    KeyCode::Enter => {
+                        if let Some(action) = selected {
+                            let unsafe_ram = matches!(action, RepairAction::Ram(_))
+                                && (!world.player_gear.esd_wrist_strap_equipped
+                                    || world
+                                        .rack_nodes(*rack_id)
+                                        .get(*selected_node_index)
+                                        .is_some_and(|node| node.power_state.is_powered()));
+                            if unsafe_ram && self.repair_confirm != Some(action) {
+                                self.repair_confirm = Some(action);
+                                self.repair_message =
+                                    "VARNING: RAM skadas! Tryck Enter igen för att bekräfta."
+                                        .into();
+                            } else {
+                                self.repair_confirm = None;
+                                self.repair_message =
+                                    match world.repair(*rack_id, *selected_node_index, action) {
+                                        Ok(()) => "Åtgärden slutförd.".into(),
+                                        Err(error) => format!("Underhåll: {error}"),
+                                    };
+                                let count =
+                                    world.repair_options(*rack_id, *selected_node_index).len();
+                                self.repair_selected =
+                                    self.repair_selected.min(count.saturating_sub(1));
+                            }
                         }
                     }
                     _ => {}
@@ -90,6 +509,25 @@ impl AppState {
     }
 }
 
+fn parse_ip_config(input: &str) -> Result<IpConfig, String> {
+    let fields: Vec<_> = input.split(',').map(str::trim).collect();
+    if fields.len() < 2 || fields.len() > 3 {
+        return Err("Ange IP/CIDR,VLAN[,GATEWAY]".into());
+    }
+    let (address, cidr) = fields[0].split_once('/').ok_or("CIDR saknas")?;
+    let cidr = cidr.parse::<u8>().map_err(|_| "Ogiltig CIDR")?;
+    let vlan = fields[1].parse::<u16>().map_err(|_| "Ogiltigt VLAN")?;
+    Ok(IpConfig {
+        address: address.into(),
+        cidr,
+        vlan: Some(vlan),
+        gateway: fields
+            .get(2)
+            .filter(|gateway| !gateway.is_empty())
+            .map(|gateway| (*gateway).to_string()),
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -97,6 +535,34 @@ mod tests {
 
     fn press(app: &mut AppState, world: &mut WorldState, code: KeyCode) -> bool {
         app.handle_key(world, KeyEvent::new(code, KeyModifiers::NONE))
+    }
+
+    #[test]
+    fn port_controls_clean_disconnect_and_connect_with_visible_errors() {
+        let mut world = WorldState::demo();
+        let initial_cables = world.cables.len();
+        let mut app = AppState::default();
+        press(&mut app, &mut world, KeyCode::Char('e'));
+        press(&mut app, &mut world, KeyCode::Char('n'));
+        assert!(matches!(app.mode, AppMode::Network { .. }));
+        press(&mut app, &mut world, KeyCode::Char('c'));
+        assert_eq!(
+            world.nodes[0].nics[0].link_state,
+            crate::sim::LinkState::Up { speed_gbps: 25 }
+        );
+        press(&mut app, &mut world, KeyCode::Char('x'));
+        press(&mut app, &mut world, KeyCode::Enter);
+        press(&mut app, &mut world, KeyCode::Enter);
+        assert!(app.network.message.contains("två olika portar"));
+        assert_eq!(world.cables.len(), initial_cables - 1);
+        press(&mut app, &mut world, KeyCode::Down);
+        press(&mut app, &mut world, KeyCode::Down);
+        press(&mut app, &mut world, KeyCode::Down);
+        press(&mut app, &mut world, KeyCode::Enter);
+        assert_eq!(world.cables.len(), initial_cables);
+        assert!(app.network.message.contains("ansluten"));
+        press(&mut app, &mut world, KeyCode::Esc);
+        assert!(matches!(app.mode, AppMode::Inspect { .. }));
     }
 
     #[test]
@@ -113,9 +579,9 @@ mod tests {
         ));
         press(&mut app, &mut world, KeyCode::Down);
         press(&mut app, &mut world, KeyCode::Char(' '));
-        assert!(world.nodes[0].powered_on);
-        assert!(!world.nodes[1].powered_on);
-        assert!(world.nodes[2].powered_on);
+        assert!(world.nodes[0].power_state.is_powered());
+        assert!(!world.nodes[1].power_state.is_powered());
+        assert!(world.nodes[2].power_state.is_powered());
         press(&mut app, &mut world, KeyCode::Esc);
         assert!(matches!(app.mode, AppMode::Default));
         assert_eq!((world.player.x, world.player.y), (4, 3));
@@ -163,9 +629,49 @@ mod tests {
             }
         ));
         press(&mut app, &mut world, KeyCode::Char(' '));
-        assert!(!world.nodes[2].powered_on);
-        assert!(world.nodes[0].powered_on);
+        assert!(!world.nodes[2].power_state.is_powered());
+        assert!(world.nodes[0].power_state.is_powered());
         press(&mut app, &mut world, KeyCode::Backspace);
         assert_eq!((world.player.x, world.player.y), (10, 4));
+    }
+
+    #[test]
+    fn cooling_panel_controls_selected_unit_and_preserves_position() {
+        let mut world = WorldState::demo();
+        world.player.x = 16;
+        world.player.y = 1;
+        world.player.facing = Direction::East;
+        world.cooling_units[1].filter_clog_pct = 80.0;
+        let mut app = AppState::default();
+        press(&mut app, &mut world, KeyCode::Char('e'));
+        assert!(matches!(
+            app.mode,
+            AppMode::InspectCooling {
+                cooling_id: CoolingId(1)
+            }
+        ));
+        press(&mut app, &mut world, KeyCode::Down);
+        press(&mut app, &mut world, KeyCode::Right);
+        press(&mut app, &mut world, KeyCode::Char('r'));
+        assert_eq!(world.cooling_units[1].target_supply_temp_c, 19.0);
+        assert_eq!(world.cooling_units[1].fan_speed_pct, 80.0);
+        assert_eq!(world.cooling_units[1].filter_clog_pct, 0.0);
+        assert_eq!(world.cooling_units[0].target_supply_temp_c, 20.0);
+        assert_eq!(world.cooling_units[0].fan_speed_pct, 75.0);
+        for _ in 0..50 {
+            press(&mut app, &mut world, KeyCode::Down);
+            press(&mut app, &mut world, KeyCode::Left);
+        }
+        assert_eq!(world.cooling_units[1].target_supply_temp_c, 14.0);
+        assert_eq!(world.cooling_units[1].fan_speed_pct, 0.0);
+        for _ in 0..50 {
+            press(&mut app, &mut world, KeyCode::Up);
+            press(&mut app, &mut world, KeyCode::Right);
+        }
+        assert_eq!(world.cooling_units[1].target_supply_temp_c, 28.0);
+        assert_eq!(world.cooling_units[1].fan_speed_pct, 100.0);
+        press(&mut app, &mut world, KeyCode::Esc);
+        assert!(matches!(app.mode, AppMode::Default));
+        assert_eq!((world.player.x, world.player.y), (16, 1));
     }
 }

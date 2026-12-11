@@ -1,6 +1,9 @@
+mod cooling_view;
 mod floor_view;
 mod layout;
+mod network_view;
 mod rack_view;
+mod repair_view;
 mod telemetry;
 
 use crate::{
@@ -10,7 +13,7 @@ use crate::{
 use ratatui::{
     Frame,
     layout::{Constraint, Direction, Layout, Rect},
-    widgets::Paragraph,
+    widgets::{Clear, Paragraph},
 };
 
 pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
@@ -25,11 +28,48 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
                 .constraints([Constraint::Min(0), Constraint::Length(1)])
                 .areas(frame.area());
             let areas = layout::split(dashboard);
-            rack_view::render(frame, areas.rack, world, rack_id, selected_node_index);
+            rack_view::render(
+                frame,
+                areas.rack,
+                world,
+                rack_id,
+                selected_node_index,
+                &mut app.rack_scroll,
+            );
             telemetry::render(frame, areas.telemetry, world, rack_id, selected_node_index);
             frame.render_widget(
-                Paragraph::new("[↑/↓/j/k] Välj nod  [Space] Ström  [Esc/E] Tillbaka  [Q] Avsluta"),
+                Paragraph::new(
+                    "[↑/↓] Nod [Space] Ström [N] Portar [B] Underhåll [F5] Spara [F9] Ladda [Esc] [Q]",
+                ),
                 footer,
+            );
+        }
+        AppMode::InspectCooling { cooling_id } => {
+            cooling_view::render(frame, frame.area(), world, cooling_id);
+        }
+        AppMode::Network { .. } => network_view::render(frame, frame.area(), world, &app.network),
+        AppMode::Repair {
+            rack_id,
+            selected_node_index,
+        } => repair_view::render(
+            frame,
+            frame.area(),
+            world,
+            rack_id,
+            selected_node_index,
+            app.repair_selected,
+            &app.repair_message,
+        ),
+    }
+    if let Some(notice) = &app.notice {
+        let area = frame.area();
+        if area.height > 0 {
+            let line = Rect::new(area.x, area.y + area.height - 1, area.width, 1);
+            frame.render_widget(Clear, line);
+            frame.render_widget(
+                Paragraph::new(notice.as_str())
+                    .style(ratatui::style::Style::default().fg(ratatui::style::Color::Yellow)),
+                line,
             );
         }
     }
@@ -56,6 +96,140 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn network_view_shows_fault_and_cleaning_result() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut world = WorldState::demo();
+        let mut app = AppState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(&mut world, key(KeyCode::Char('e')));
+        app.handle_key(&mut world, key(KeyCode::Char('n')));
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let before = screen(&terminal);
+        assert!(before.contains("NODE-01"));
+        assert!(before.contains("25G-SR"));
+        assert!(before.contains("smutsig fiber"));
+        assert!(before.contains("dBm"));
+        assert!(before.contains("rengörare: 5"));
+        app.handle_key(&mut world, key(KeyCode::Char('c')));
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let after = screen(&terminal);
+        assert!(after.contains("Fibern rengjord"));
+        assert!(after.contains("UP: 25 Gb/s"));
+        assert!(after.contains("rengörare: 4"));
+    }
+
+    #[test]
+    fn repair_ui_warns_then_allows_fault_recovery() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut world = WorldState::demo();
+        let mut app = AppState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(&mut world, key(KeyCode::Char('e')));
+        app.handle_key(&mut world, key(KeyCode::Char('b')));
+        app.handle_key(&mut world, key(KeyCode::Enter));
+        assert_eq!(world.nodes[0].power_state, crate::sim::PowerState::Running);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let warning = screen(&terminal);
+        assert!(warning.contains("RAM skadas"));
+        assert!(warning.contains("ESD: AV"));
+        app.handle_key(&mut world, key(KeyCode::Enter));
+        assert_eq!(world.nodes[0].power_state, crate::sim::PowerState::Fault);
+        app.handle_key(&mut world, key(KeyCode::Esc));
+        app.handle_key(&mut world, key(KeyCode::Char(' ')));
+        app.handle_key(&mut world, key(KeyCode::Char('b')));
+        app.handle_key(&mut world, key(KeyCode::Char('w')));
+        app.handle_key(&mut world, key(KeyCode::Enter));
+        assert!(world.nodes[0].dimm_slots[0].is_some());
+        assert_eq!(world.nodes[0].power_state, crate::sim::PowerState::Off);
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("Åtgärden slutförd"));
+    }
+
+    #[test]
+    fn load_requires_confirmation_and_can_be_cancelled() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut world = WorldState::demo();
+        let mut app = AppState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(&mut world, key(KeyCode::F(9)));
+        assert!(app.confirm_load);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("Tryck F9 igen"));
+        app.handle_key(&mut world, key(KeyCode::Esc));
+        assert!(!app.confirm_load);
+        assert_eq!(world.tick, 0);
+    }
+
+    #[test]
+    fn configures_ip_and_pings_through_two_spines_in_ui() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut world = WorldState::demo();
+        let mut app = AppState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(&mut world, key(KeyCode::Char('e')));
+        app.handle_key(&mut world, key(KeyCode::Char('n')));
+        app.handle_key(&mut world, key(KeyCode::Down));
+        app.handle_key(&mut world, key(KeyCode::Char('i')));
+        app.handle_key(
+            &mut world,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        for ch in "10.0.0.20/24,10".chars() {
+            app.handle_key(&mut world, key(KeyCode::Char(ch)));
+        }
+        app.handle_key(&mut world, key(KeyCode::Enter));
+        assert_eq!(
+            world.nodes[0].nics[1].ip_config.as_ref().unwrap().address,
+            "10.0.0.20"
+        );
+        app.handle_key(&mut world, key(KeyCode::Char('p')));
+        for _ in 0..4 {
+            app.handle_key(&mut world, key(KeyCode::Down));
+        }
+        app.handle_key(&mut world, key(KeyCode::Char('p')));
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let panel = screen(&terminal);
+        assert!(panel.contains("PING OK"));
+        assert!(panel.contains("2 ECMP"));
+        assert!(panel.contains("SPINE-"));
+    }
+
+    #[test]
+    fn rack_view_displays_switch_and_active_ports() {
+        let world = WorldState::demo();
+        let mut app = AppState {
+            mode: AppMode::Inspect {
+                rack_id: RackId(0),
+                selected_node_index: 0,
+            },
+            ..AppState::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let panel = screen(&terminal);
+        assert!(panel.contains("U42  [TOR-SW-01]"));
+        assert!(panel.contains("3/4 UP"));
     }
 
     #[test]
@@ -123,7 +297,7 @@ mod tests {
             .unwrap();
         let rack = screen(&terminal);
         assert!(rack.contains("2 noder | 2 ON / 0 OFF"));
-        assert!(rack.contains("Max temp: 58°C"));
+        assert!(rack.contains("Max temp: 58.0°C"));
 
         world.player.x = 1;
         world.player.y = 1;
@@ -133,6 +307,40 @@ mod tests {
         let crac = screen(&terminal);
         assert!(crac.contains("CRAC-kylenhet"));
         assert!(!crac.contains("Öppna rack-konsol"));
+        assert!(crac.contains("[E] Öppna kylpanel"));
+    }
+
+    #[test]
+    fn cooling_panel_shows_live_unit_values_and_controls() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut world = WorldState::demo();
+        world.tick();
+        let initial_capacity = world.cooling_units[0].cooling_capacity_kw;
+        world.player.x = 1;
+        world.player.y = 1;
+        world.player.facing = crate::sim::Direction::East;
+        world.cooling_units[0].filter_clog_pct = 50.0;
+        let mut app = AppState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(&mut world, key(KeyCode::Char('e')));
+        app.handle_key(&mut world, key(KeyCode::Down));
+        app.handle_key(&mut world, key(KeyCode::Right));
+        app.handle_key(&mut world, key(KeyCode::Char('r')));
+        world.tick();
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let panel = screen(&terminal);
+        assert!(panel.contains("KYL-01"));
+        assert!(panel.contains("CRAC (kompressor)"));
+        assert!(panel.contains("Aktuell kyleffekt:"));
+        assert!(panel.contains("Elförbrukning:"));
+        assert!(panel.contains("[R] Byt filter"));
+        assert!(panel.contains("19.0 °C"));
+        assert!(panel.contains("80 %"));
+        assert!(world.cooling_units[0].filter_clog_pct < 0.01);
+        assert!(world.cooling_units[0].cooling_capacity_kw > initial_capacity);
     }
 
     #[test]
@@ -164,12 +372,16 @@ mod tests {
         let mut world = WorldState::demo();
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         for (powered_on, temperature, expected) in [
-            (true, 51, Color::Rgb(99, 195, 129)),
-            (false, 51, Color::Rgb(239, 191, 81)),
-            (true, 80, Color::Rgb(235, 97, 88)),
+            (true, 51.0, Color::Rgb(99, 195, 129)),
+            (false, 51.0, Color::Rgb(239, 191, 81)),
+            (true, 80.0, Color::Rgb(235, 97, 88)),
         ] {
-            world.nodes[0].powered_on = powered_on;
-            world.nodes[0].temperature_celsius = temperature;
+            world.nodes[0].power_state = if powered_on {
+                crate::sim::PowerState::Running
+            } else {
+                crate::sim::PowerState::Off
+            };
+            world.nodes[0].cpu_temp_c = temperature;
             let mut app = AppState::default();
             terminal
                 .draw(|frame| draw(frame, &world, &mut app))
@@ -192,5 +404,33 @@ mod tests {
                     .any(|cell| cell.symbol() == "┌" && cell.fg == Color::Rgb(239, 191, 81))
             );
         }
+    }
+
+    #[test]
+    fn rack_view_scrolls_to_blanking_panels_and_shows_server_sel() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+
+        let mut world = WorldState::demo();
+        let mut app = AppState {
+            mode: AppMode::Inspect {
+                rack_id: RackId(0),
+                selected_node_index: 0,
+            },
+            ..AppState::default()
+        };
+        world.toggle_server_power(RackId(0), 0);
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let inspect = screen(&terminal);
+        assert!(inspect.contains("EFFEKT:"));
+        assert!(inspect.contains("PSU A:"));
+        assert!(inspect.contains("Server powered off"));
+        app.handle_key(&mut world, KeyEvent::new(KeyCode::End, KeyModifiers::NONE));
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("U01  [BLANKING PANEL]"));
     }
 }

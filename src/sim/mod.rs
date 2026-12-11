@@ -1,11 +1,19 @@
 mod cables;
 mod floor;
+mod maintenance;
 mod network;
+mod persistence;
 mod thermal;
 mod world;
 
-pub use cables::Cable;
+pub use cables::{Cable, CableError, CableType};
 pub use floor::{Direction, FloorMap, PlayerState, Tile};
-pub use network::{NetworkPort, PortState};
-pub use thermal::ThermalGrid;
-pub use world::{RackId, WorldState};
+pub use maintenance::{PlayerGear, RepairAction, SparePart};
+pub use network::{
+    IpConfig, LinkError, LinkState, NetworkPort, NetworkSwitch, PortFormFactor, PortId, PortKind,
+    SwitchTier,
+};
+pub use thermal::{
+    CoolingId, CoolingType, CoolingUnit, SHUTDOWN_TEMP_C, ThermalGrid, WARNING_TEMP_C,
+};
+pub use world::{DeviceId, PowerState, RackId, RackSlot, WorldState};

@@ -1,6 +1,6 @@
 use serde::{Deserialize, Serialize};
 
-use super::RackId;
+use super::{CoolingId, RackId};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 pub enum Direction {
@@ -42,7 +42,7 @@ pub enum Tile {
     Floor,
     Wall,
     Rack(RackId),
-    CracUnit,
+    CracUnit(CoolingId),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

@@ -1,125 +1,84 @@
 use crate::sim::{RackId, WorldState};
 use ratatui::{
     Frame,
-    layout::{Constraint, Direction, Layout},
-    style::{Color, Style},
+    layout::{Constraint, Direction, Layout, Rect},
     text::Line,
-    widgets::{Block, Borders, Gauge, List, ListItem, Paragraph},
+    widgets::{Block, Borders, List, ListItem, Paragraph},
 };
 
-pub fn render(
-    frame: &mut Frame,
-    area: ratatui::layout::Rect,
-    world: &WorldState,
-    rack_id: RackId,
-    selected: usize,
-) {
+pub fn render(frame: &mut Frame, area: Rect, world: &WorldState, rack_id: RackId, selected: usize) {
     let [metrics, network, events] = Layout::default()
         .direction(Direction::Vertical)
         .constraints([
-            Constraint::Length(8),
-            Constraint::Length(7),
+            Constraint::Length(9),
+            Constraint::Length(5),
             Constraint::Min(5),
         ])
         .areas(area);
-
-    let node = world
-        .nodes
-        .iter()
-        .filter(|node| node.rack_id == rack_id)
-        .nth(selected);
+    let nodes = world.rack_nodes(rack_id);
+    let node = nodes.get(selected);
     let block = Block::default()
         .title(
-            node.map(|node| {
-                format!(
-                    " TELEMETRI: {} [{}] {} ",
-                    node.name,
-                    node.role,
-                    if node.powered_on { "ON" } else { "OFF" }
-                )
-            })
-            .unwrap_or_else(|| " TELEMETRI: INGEN NOD ".to_string()),
+            node.map(|node| format!(" TELEMETRI: {} [{}] ", node.hostname, node.power_state))
+                .unwrap_or_else(|| " TELEMETRI: INGEN NOD ".to_string()),
         )
         .borders(Borders::ALL);
-    let inner = block.inner(metrics);
-    frame.render_widget(block, metrics);
-    if let Some(node) = node {
-        let metrics_layout = Layout::default()
-            .direction(Direction::Vertical)
-            .constraints([
-                Constraint::Length(2),
-                Constraint::Length(2),
-                Constraint::Length(2),
-            ])
-            .split(inner);
-        for (target, (label, value)) in metrics_layout.iter().zip([
-            (
-                "CPU LOAD",
-                if node.powered_on { node.cpu_percent } else { 0 },
-            ),
-            (
-                "MEM USED",
-                if node.powered_on {
-                    node.memory_percent
-                } else {
-                    0
-                },
-            ),
-            ("CHASSIS TEMP (°C)", node.temperature_celsius),
-        ]) {
-            frame.render_widget(
-                Gauge::default()
-                    .block(Block::default().title(label))
-                    .gauge_style(Style::default().fg(Color::Green))
-                    .percent(u16::from(value.min(100))),
-                *target,
-            );
-        }
+    let lines = if let Some(node) = node {
+        let rack = world.racks.iter().find(|rack| rack.id == rack_id);
+        let a = rack.is_some_and(|rack| rack.pdu_a.active)
+            && node.psu_a.connected
+            && node.psu_a.healthy;
+        let b = rack.is_some_and(|rack| rack.pdu_b.active)
+            && node.psu_b.connected
+            && node.psu_b.healthy;
+        vec![
+            Line::from(format!(
+                "CPU: {:.1}% {}",
+                node.cpu_load,
+                if node.throttled { "[THROTTLED]" } else { "" }
+            )),
+            Line::from(format!("CPU TEMP: {:.1}°C", node.cpu_temp_c)),
+            Line::from(format!("EFFEKT: {:.1} W", node.power_w)),
+            Line::from(format!(
+                "PSU A: {}  PSU B: {}",
+                if a { "OK" } else { "OFF" },
+                if b { "OK" } else { "OFF" }
+            )),
+            Line::from(format!("BMC: {} ({})", node.bmc.ip, node.bmc.oob_port.name)),
+        ]
     } else {
-        frame.render_widget(Paragraph::new("Inga servrar i detta rack."), inner);
-    }
-
+        vec![Line::from("Inga servrar i detta rack.")]
+    };
+    frame.render_widget(Paragraph::new(lines).block(block), metrics);
     let traffic = node
-        .filter(|node| node.powered_on)
-        .and_then(|node| {
-            node.ports.first().map(|port| match port.state {
-                crate::sim::PortState::LinkUp { rx_bps, .. } => {
-                    format!("RX: {} Mbps", rx_bps / 1_000_000)
-                }
-                crate::sim::PortState::Down => "LINK DOWN".to_string(),
-            })
+        .map(|node| {
+            std::iter::once(&node.bmc.oob_port)
+                .chain(node.nics.iter())
+                .map(|port| {
+                    Line::from(format!(
+                        "{} {}: {}",
+                        port.name, port.form_factor, port.link_state
+                    ))
+                })
+                .collect::<Vec<_>>()
         })
-        .unwrap_or_else(|| "NO ACTIVE PORTS".to_string());
+        .unwrap_or_else(|| vec![Line::from("Ingen nod")]);
     frame.render_widget(
-        Paragraph::new(vec![
-            Line::from(
-                if node.is_some_and(|node| node.powered_on && !node.ports.is_empty()) {
-                    "EXEMPELGRAF: ▂▃▄▆▅▇▆▇█▇██▆▅▄▅▆▇▇█"
-                } else {
-                    "Ingen trafik"
-                },
-            ),
-            Line::from(traffic),
-        ])
-        .block(
-            Block::default()
-                .title(" NÄTVERKSTRAFIK ")
-                .borders(Borders::ALL),
-        ),
+        Paragraph::new(traffic).block(Block::default().title(" NÄTVERK ").borders(Borders::ALL)),
         network,
     );
-
-    let items = world
-        .event_log
-        .iter()
-        .map(|event| ListItem::new(event.as_str()))
-        .collect::<Vec<_>>();
+    let items = node
+        .map(|node| {
+            node.bmc
+                .sel
+                .iter()
+                .rev()
+                .map(|event| ListItem::new(format!("[{}] {}", event.tick, event.message)))
+                .collect::<Vec<_>>()
+        })
+        .unwrap_or_default();
     frame.render_widget(
-        List::new(items).block(
-            Block::default()
-                .title(" KERNEL & IPMI EVENT LOG ")
-                .borders(Borders::ALL),
-        ),
+        List::new(items).block(Block::default().title(" BMC / SEL ").borders(Borders::ALL)),
         events,
     );
 }

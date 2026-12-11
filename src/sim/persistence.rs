@@ -1,0 +1,224 @@
+use std::{
+    collections::HashSet,
+    fs::{self, OpenOptions},
+    io::Write,
+    path::{Path, PathBuf},
+    sync::atomic::{AtomicU64, Ordering},
+    time::{SystemTime, UNIX_EPOCH},
+};
+
+use anyhow::{Context, Result, bail, ensure};
+use directories::ProjectDirs;
+
+use super::{DeviceId, RackSlot, Tile, WorldState};
+
+static TEMP_SEQUENCE: AtomicU64 = AtomicU64::new(0);
+
+impl WorldState {
+    fn save_path() -> Result<PathBuf> {
+        let dirs = ProjectDirs::from("io", "DwarfRack", "DwarfRack")
+            .context("operativsystemets datamapp kunde inte fastställas")?;
+        Ok(dirs.data_local_dir().join("save.json"))
+    }
+
+    pub fn save_to_disk(&self) -> Result<PathBuf> {
+        let path = Self::save_path()?;
+        self.save_to_path(&path)?;
+        Ok(path)
+    }
+
+    pub fn load_from_disk() -> Result<Self> {
+        let path = Self::save_path()?;
+        Self::load_from_path(&path)
+    }
+
+    pub fn save_to_path(&self, path: &Path) -> Result<()> {
+        self.validate_save()?;
+        let json = serde_json::to_string_pretty(self).context("kunde inte serialisera spelet")?;
+        let _: WorldState =
+            serde_json::from_str(&json).context("spelet innehåller ogiltiga värden")?;
+        let parent = path.parent().context("sparfilens mapp saknas")?;
+        fs::create_dir_all(parent)
+            .with_context(|| format!("kunde inte skapa {}", parent.display()))?;
+        let time = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .context("systemklockan är ogiltig")?
+            .as_nanos();
+        let name = path
+            .file_name()
+            .context("sparfilens namn saknas")?
+            .to_string_lossy();
+        let temp = parent.join(format!(
+            ".{name}.{}.{time}.{}.tmp",
+            std::process::id(),
+            TEMP_SEQUENCE.fetch_add(1, Ordering::Relaxed)
+        ));
+        let mut file = OpenOptions::new()
+            .write(true)
+            .create_new(true)
+            .open(&temp)
+            .with_context(|| format!("kunde inte skapa temporär sparfil i {}", parent.display()))?;
+        let result = (|| -> Result<()> {
+            file.write_all(json.as_bytes())
+                .context("kunde inte skriva sparfilen")?;
+            file.sync_all()
+                .context("kunde inte synkronisera sparfilen")?;
+            drop(file);
+            fs::rename(&temp, path)
+                .with_context(|| format!("kunde inte ersätta {}", path.display()))?;
+            Ok(())
+        })();
+        if let Err(error) = result {
+            if let Err(cleanup) = fs::remove_file(&temp) {
+                if cleanup.kind() != std::io::ErrorKind::NotFound {
+                    bail!(
+                        "{error:#}; kunde inte ta bort {}: {cleanup}",
+                        temp.display()
+                    );
+                }
+            }
+            return Err(error);
+        }
+        Ok(())
+    }
+
+    pub fn load_from_path(path: &Path) -> Result<Self> {
+        let contents = fs::read_to_string(path)
+            .with_context(|| format!("kunde inte läsa {}", path.display()))?;
+        let mut world: Self =
+            serde_json::from_str(&contents).context("sparfilen är inte giltig speldata")?;
+        world
+            .validate_save()
+            .context("sparfilens spelvärld är ogiltig")?;
+        world.update_cable_airflow();
+        world.update_network();
+        Ok(world)
+    }
+
+    fn validate_save(&self) -> Result<()> {
+        ensure!(
+            self.floor.width > 0
+                && self.floor.height > 0
+                && self.floor.width.checked_mul(self.floor.height) == Some(self.floor.tiles.len()),
+            "ogiltig golvkarta"
+        );
+        ensure!(
+            self.floor.tile(self.player.x, self.player.y) == Some(Tile::Floor),
+            "ogiltig spelarposition"
+        );
+        let rack_ids: HashSet<_> = self.racks.iter().map(|rack| rack.id).collect();
+        let node_ids: HashSet<_> = self.nodes.iter().map(|node| node.id).collect();
+        let switch_ids: HashSet<_> = self.switches.iter().map(|switch| switch.id).collect();
+        ensure!(
+            rack_ids.len() == self.racks.len()
+                && node_ids.len() == self.nodes.len()
+                && switch_ids.len() == self.switches.len(),
+            "dubbla enhets-ID:n"
+        );
+        for rack in &self.racks {
+            ensure!(
+                rack.slots.len() == usize::from(rack.total_u),
+                "ogiltigt antal U-platser"
+            );
+            for slot in &rack.slots {
+                if let RackSlot::Occupied { device_id, .. } = slot {
+                    ensure!(
+                        match device_id {
+                            DeviceId::Server(id) => node_ids.contains(id),
+                            DeviceId::Switch(id) => switch_ids.contains(id),
+                        },
+                        "rack innehåller okänd enhet"
+                    );
+                }
+            }
+        }
+        for tile in &self.floor.tiles {
+            if let Tile::Rack(id) = tile {
+                ensure!(rack_ids.contains(id), "golvet refererar till okänt rack");
+            }
+        }
+        let ports: Vec<_> = self.ports().collect();
+        let port_ids: HashSet<_> = ports.iter().map(|port| port.id).collect();
+        ensure!(port_ids.len() == ports.len(), "dubbla port-ID:n");
+        let cable_ids: HashSet<_> = self.cables.iter().map(|cable| cable.id).collect();
+        ensure!(cable_ids.len() == self.cables.len(), "dubbla kabel-ID:n");
+        for cable in &self.cables {
+            ensure!(
+                cable.id.0 < self.next_cable_id && cable.end_a != cable.end_b,
+                "ogiltigt kabel-ID eller ändpunkt"
+            );
+            ensure!(
+                self.port(cable.end_a).and_then(|port| port.connected_cable) == Some(cable.id)
+                    && self.port(cable.end_b).and_then(|port| port.connected_cable)
+                        == Some(cable.id),
+                "ofullständig kabelanslutning"
+            );
+        }
+        for port in ports {
+            if let Some(id) = port.connected_cable {
+                ensure!(
+                    self.cables.iter().any(|cable| cable.id == id
+                        && (cable.end_a == port.id || cable.end_b == port.id)),
+                    "porten refererar till fel kabel"
+                );
+            }
+        }
+        Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::sim::SparePart;
+
+    #[test]
+    fn save_round_trip_overwrite_and_invalid_data_protect_existing_file() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("dwarf-rack-test-{}-{unique}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("save.json");
+        let mut world = WorldState::demo();
+        world.player_gear.esd_wrist_strap_equipped = true;
+        world.player_gear.one_click_cleaners = 2;
+        world.save_to_path(&path).unwrap();
+        world.player_gear.one_click_cleaners = 1;
+        world.tick();
+        world.save_to_path(&path).unwrap();
+        let loaded = WorldState::load_from_path(&path).unwrap();
+        assert_eq!(
+            serde_json::to_value(&loaded).unwrap(),
+            serde_json::to_value(&world).unwrap()
+        );
+        assert_eq!(loaded.tick, world.tick);
+        assert_eq!(loaded.racks.len(), world.racks.len());
+        assert_eq!(loaded.switches.len(), world.switches.len());
+        assert_eq!(loaded.cables.len(), world.cables.len());
+        assert_eq!(
+            loaded.cables[0].contamination,
+            world.cables[0].contamination
+        );
+        assert!(loaded.player_gear.esd_wrist_strap_equipped);
+        assert_eq!(loaded.player_gear.one_click_cleaners, 1);
+        assert_eq!(
+            loaded
+                .player_gear
+                .count(|part| matches!(part, SparePart::Ram(_))),
+            world
+                .player_gear
+                .count(|part| matches!(part, SparePart::Ram(_)))
+        );
+        let original = fs::read_to_string(&path).unwrap();
+        world.floor.width = 0;
+        assert!(world.save_to_path(&path).is_err());
+        assert_eq!(fs::read_to_string(&path).unwrap(), original);
+        fs::write(&path, "invalid json").unwrap();
+        assert!(WorldState::load_from_path(&path).is_err());
+        fs::remove_file(&path).unwrap();
+        fs::remove_dir(&folder).unwrap();
+    }
+}

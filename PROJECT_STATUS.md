@@ -5,8 +5,10 @@
 DWARF-RACK är ett terminalbaserat datacenter-simulatorspel skrivet i Rust.
 Projektet använder `ratatui` för gränssnittet och `crossterm` för terminalhantering.
 
-Den nuvarande versionen är en första MVP-grund med ett navigerbart datacentergolv
-och en rack-dashboard. Telemetrin och händelseloggen använder statiska exempeldata.
+Den nuvarande versionen har ett navigerbart datacentergolv, rack-, nätverks-,
+underhålls- och kylpaneler samt förenklad simulering av serverlast, ström och
+temperatur. MVP-faserna 1–5 är implementerade inom de förenklingar som anges
+nedan; övriga delar av den större arkitekturen återstår.
 
 ## Teknisk setup
 
@@ -14,12 +16,10 @@ och en rack-dashboard. Telemetrin och händelseloggen använder statiska exempel
 - TUI: `ratatui`
 - Terminalinput och terminalhantering: `crossterm`
 - Serialisering: `serde`
+- Spelfiler: `serde_json`, `directories`
+- Felhantering: `anyhow`, `thiserror`
 - Förberedda beroenden:
-  - `serde_json`
-  - `directories`
   - `slotmap`
-  - `anyhow`
-  - `thiserror`
 
 Manifestet finns i `Cargo.toml` och låsta beroendeversioner i `Cargo.lock`.
 
@@ -37,15 +37,20 @@ dwarf-rack/
     ├── sim/
     │   ├── mod.rs
     │   ├── floor.rs
+    │   ├── maintenance.rs
+    │   ├── persistence.rs
     │   ├── world.rs
     │   ├── network.rs
     │   ├── cables.rs
     │   └── thermal.rs
     └── ui/
         ├── mod.rs
+        ├── cooling_view.rs
         ├── floor_view.rs
         ├── layout.rs
+        ├── network_view.rs
         ├── rack_view.rs
+        ├── repair_view.rs
         └── telemetry.rs
 ```
 
@@ -77,15 +82,21 @@ Modellen innehåller:
 - `WorldState`
 - `FloorMap`, `Tile`, `PlayerState` och `Direction`
 - `Rack`
+- `RackSlot`, `DeviceId` och dubbla PDU-matningar
 - `ServerNode`
+- Strömtillstånd, komponenter, PSU:er och BMC med SEL-händelser
 - `NetworkPort`
-- `PortState`
+- `PortId`, `PortFormFactor`, `Transceiver`, `LinkState` och `IpConfig`
+- `NetworkSwitch`, `SwitchTier`, VLAN och förenklad reachability
+- `PlayerGear`, reservdelar och underhållsåtgärder
 - `Cable`
-- `ThermalGrid`
+- `ThermalGrid`, `CoolingUnit` och `CoolingType`
 - Typade ID:n:
   - `RackId`
   - `NodeId`
   - `CableId`
+  - `SwitchId`
+  - `CoolingId`
 
 Simuleringsobjekten kan serialiseras med Serde.
 
@@ -96,24 +107,136 @@ Simuleringsobjekten kan serialiseras med Serde.
 - Layout med rackvy och telemetripanel
 - Golvvy med 8×8 RGB-pixelsprites (8×4 terminaltecken), riktning, mjuk kamera och situationspanel
 - Statusfärger för rack och förhandsvisning av rack eller CRAC framför spelaren
-- Statisk rackvisualisering
+- Kylpanel med börvärde, fläkthastighet och filterunderhåll
+- Rackvisualisering med U-platser, blankningspaneler och enheter över flera U
 - Nodmarkering
-- CPU-, minnes- och temperaturmätare
-- Nätverkstrafikpanel
-- Kernel/IPMI-händelselogg
+- CPU-last, temperatur, effekt och PSU-status
+- Port- och kabelpanel med länkstatus, transceivers och fysiska fel
+- Underhållspanel med ESD-status, reservdelar och komponentplatser
+- BMC/SEL-händelselogg för vald server
 
-Dashboarden använder exempeldata från `WorldState::demo()`.
+Startvärlden kommer från `WorldState::demo()`; servertelemetrin förändras sedan
+med simuleringen. Länkstatus och anslutningstester beräknas från fysiska
+anslutningar och en förenklad routingmodell; löpande nätverkstrafik simuleras
+ännu inte.
 Spelet startar på en 20×12-karta med tre rack och två kylenheter.
 Golvyn använder half-block-tecken och RGB-färger; en terminal med stöd för
-truecolor rekommenderas. Rackens ljusdioder och CRAC-enheternas visuella
-kalluftsmarkeringar animeras, men kylningen simuleras inte.
-Golvyn visar rackens nodstatus och temperatur från exempeldata. Gul rackfärg
-betyder minst en avstängd nod, röd betyder minst en nod på 80 °C eller mer,
-och ett tomt rack visas grått. Rumstemperatur, effekt och PUE visas som
-ej simulerade; CRAC-enheter kan ännu inte inspekteras.
+truecolor rekommenderas. Rackens ljusdioder och aktiva CRAC-enheters visuella
+kalluftsmarkeringar animeras.
+Golvyn visar rackens nodstatus och temperatur. Gul rackfärg indikerar varning
+(till exempel avstängd nod, temperatur på minst 65 °C eller förlorad redundans);
+rött indikerar kritisk temperatur eller termisk avstängning. Tomma rack är grå.
+Rumstemperatur, total IT- och kyleffekt samt PUE uppdateras varje tick.
+PUE visas som `--` när IT-effekten är noll.
 Spelaren kan inte gå genom väggar, rack eller kylenheter. Senaste riktningen
-sparas även när rörelsen blockeras. Golvkartan och spelarens position kan
-serialiseras, men save/load är ännu inte implementerat.
+sparas även när rörelsen blockeras. Golvkartan, spelarens position och resten
+av spelvärlden sparas tillsammans.
+
+### Simulering av ström och temperatur
+
+- Simuleringen kör ett fast tick per sekund oberoende av tangenttryckningar.
+- `RackSlot` representerar en U-plats; montering kontrollerar gränser och överlapp.
+- Servrar startar via tre POST-tick. En fungerande PSU med aktiv PDU räcker;
+  när båda matningarna försvinner stängs servern av och SEL-loggen behålls.
+- CPU-last och effekt varierar deterministiskt med tid och serverroll.
+  Aktiva PSU:er delar på serverns effekt.
+- En förenklad värmemodell använder effekt, fläkthälsa, rackets insugstemperatur,
+  blockeringsgrad och andel öppna U-platser.
+- Vid 65 °C loggas en varning, vid 70 °C begränsas CPU-last till 50 %, och vid
+  80 °C utlöses termisk avstängning. Återstart blockeras tills CPU:n svalnat
+  under 65 °C. Gränser och beräkningar är spelmodeller, inte hårdvaruråd.
+- Lagringsslitage över tid är ännu inte implementerat.
+
+### Utrustning och Break/Fix
+
+- Teknikerväskan innehåller ESD-armband, optisk effektmätare, fem
+  engångsrengörare och ett begränsat lager av RAM, diskar, fläktar,
+  transceivers, kablar och blankningspaneler.
+- RAM-byte kräver avstängd server och ESD-armband. Försök utan skydd varnas
+  innan bekräftelse; om det ändå genomförs förstörs den valda modulen och
+  servern går till `Fault`. Kvittera med `Space` i rackläget, stäng av vid
+  behov och ersätt RAM med ESD-armbandet på. Ingen reservdel förbrukas vid skadan.
+- RAM-modellen har två kanaler med växelvis DIMM-platser. Summan av kapaciteten
+  visas per kanal; start blockeras om kapaciteten är noll eller olika mellan
+  kanalerna. Fläktar och diskar kan bytas medan servern kör.
+- En blankningspanel förbrukas när den installeras på en tom U-plats och
+  minskar rackets återcirkulation. Utbytta komponenter kasseras.
+- Fiberrengöring förbrukar en rengörare. Effektmätaren visar beräknad mottagen
+  dBm och dämpning baserat på motpartens sändare, kabellängd och smuts.
+  Modellen använder 0,5 dB kontaktförlust, 0,003 dB/m för MMF/MPO
+  (0,0004 dB/m för SMF) och upp till 5 dB smutsförlust; det är en
+  spelapproximation, inte ett verkligt mätvärde.
+- Anslutning i portpanelen förbrukar en reservkabel av vald typ; frånkoppling
+  lägger tillbaka kabeln med dess kontaminering bevarad. `G` byter en
+  SFP28-transceiver mot en reservdel.
+
+### Spara och ladda
+
+- `F5` sparar hela `WorldState`, inklusive utrustning, reservdelar och nätverk,
+  som läsbar JSON i den OS-specifika lokala datamappen via `ProjectDirs`.
+  Sökvägen visas efter sparning. Det finns en sparplats.
+- `F9` visar en varning; tryck `F9` igen för att ersätta det aktuella spelet.
+  Annan tangent avbryter. Laddning återgår till golvläget.
+- Sparning skriver först en separat temporär fil och ersätter sedan sparfilen.
+  Fel vid I/O eller ogiltiga data visas i terminalen; misslyckad laddning ändrar
+  inte den aktuella spelvärlden.
+
+### Nätverk, Layer 1
+
+- Servernas BMC- och SFP28-portar har stabila port-ID:n. Kablar kan anslutas,
+  kopplas loss, rengöras och dras om i portpanelen. Demovärlden innehåller en
+  smutsig fiber mellan NODE-01 och NODE-02 som kan rengöras.
+- Cat6A, DAC, OM4, OS2 och MPO valideras för kontakt, port och räckvidd.
+  Antagna maxlängder är 100 m för Cat6A, OM4 och MPO, 5 m för DAC och
+  10 000 m för OS2. DAC är begränsad till samma rack.
+- Längden är en spelapproximation: 0,5 m slack plus 0,04445 m per U-skillnad
+  och 1 m per horisontellt eller vertikalt kartsteg mellan rack.
+- Fiber kräver matchande transceivers i båda ändar; fel media, saknad transceiver
+  och smuts över 30 % visas som länkfel. Portarnas adminläge påverkar båda ändar.
+  Vanliga NIC:ar kräver en startad server; BMC fungerar även när servern är
+  avstängd, så länge minst en PSU och dess PDU har ström.
+- Varje oordnad kabel bidrar med 0,1 till blockeringen i varje berört rack,
+  högst 1,0. En kabel inom samma rack räknas bara en gång. Dragningen uppdateras
+  direkt vid anslutning, omdragning och frånkoppling.
+
+### Switchar, Spine-Leaf och OOB
+
+- Varje rack har en leaf-switch på U42. Två spine-switchar på U41 är anslutna
+  till samtliga leaf-switchar. En separat OOB-switch på U41 i RACK-03 ansluter
+  servernas BMC-portar. Produktionsportar kan inte anslutas till OOB-switchar,
+  och en spine kan endast anslutas till leaf-switchar.
+- NODE-01:s `eth1` och NODE-03:s `eth0` är anslutna till sina leaf-switchar
+  och kan användas för ping mellan rack. NODE-04 är initialt avstängd.
+  Den äldre smutsiga direktlänken mellan NODE-01:s `eth0` och NODE-02:s `eth0`
+  finns kvar för felsökning.
+- Varje switch kräver minst en aktiv rack-PDU. Dess effekt delas mellan aktiva
+  PDU:er och ingår i rackvärme och PUE. BMC är nåbar när OS är avstängt om
+  BMC, OOB-switch och deras länkar har ström.
+- Ping kontrollerar IP/CIDR, samma VLAN, switcharnas VLAN, fysiska länkar och
+  giltiga, olika ASN mellan varje leaf och spine. Flera fungerande spine-vägar
+  ger ECMP; en stabil hash av IP-par väljer en väg och ett fel på en väg gör
+  att en annan kan användas.
+- Routing är en spelmodell: eBGP-grannar och tillgängliga vägar härleds direkt
+  från konfiguration och länkar; inga verkliga BGP-sessioner, route updates
+  eller paket simuleras. Ping stöder samma subnät och VLAN samt OOB-switchens
+  managementadress, men gateway-routing mellan subnät är ännu inte modellerad.
+  Managementswitchens inbyggda adress använder `/24` och OOB-VLAN 99 i demon.
+
+### Kylning och PUE
+
+- Två kompressorbaserade CRAC-enheter finns på golvet och kan inspekteras.
+- Kylmodellen stöder även CRAH och rear-door-värmeväxlare. En rear-door-enhet
+  kopplas till ett `RackId` och kyler det rackets frånluft; den finns ännu inte
+  installerad i demovärlden. CRAH- och rear-door-typer kan ännu inte väljas i UI.
+- Kyleffekten ökar med fläkthastighet och temperaturskillnaden till börvärdet,
+  upp till enhetens kapacitetsgräns. Igensatta filter minskar effekten och
+  smutsas långsamt ned när fläkten går. Filter kan bytas i kylpanelen.
+- Rumstemperaturen ändras efter skillnaden mellan IT-värme och kyleffekt med
+  en antagen termisk massa på 300 kJ/°C. Öppna U-platser och luftflödesblockering
+  ökar återcirkulationen; blankningspaneler minskar den.
+- PUE beräknas som `(IT-effekt + kylenheternas eleffekt) / IT-effekt`. Övriga
+  fastighetslaster och extern kylvattenproduktion ingår inte. Modellen är en
+  spelapproximation, inte en dimensionerings- eller mätmodell.
 
 ## Köra projektet
 
@@ -133,10 +256,29 @@ C:\Users\Erik\.cargo\bin\cargo.exe run
 
 ### Tangentbordskontroller
 
-- Golvläge: `WASD` eller piltangenterna flyttar; `E` inspekterar racket framför spelaren.
+- Golvläge: `WASD` eller piltangenterna flyttar; `E` inspekterar racket eller kylenheten framför spelaren.
 - Rackläge: `↑` / `↓` eller `k` / `j` väljer nod; `Space` slår på/av vald nod.
+- Rackläge: `Page Up` / `Page Down` bläddrar bland U-platser; `Home` / `End` går till toppen / botten.
+- Rackläge: `N` öppnar portpanelen för den valda servern.
+- Rackläge: `B` öppnar underhåll för vald server och rack. I underhållsläget
+  väljer `↑` / `↓` komponent eller tom U-plats, `Enter` byter/installerar och
+  `W` växlar ESD-armband. `Esc` återgår till racket.
+- Portpanelen: `↑` / `↓` väljer port, `Enter` väljer de två kabeländarna,
+  `T` byter kabeltyp och `R` väljer ordnad/oordnad dragning för nästa kabel.
+  `Z` avbryter ett påbörjat val.
+- Portpanelen: `X` kopplar loss, `C` rengör fiber, `G` byter transceiver,
+  `V` ändrar kabeldragning och `A` växlar portens adminläge. `Esc` återgår.
+- Portpanelen: `I` redigerar vald ports IP som `IP/CIDR,VLAN[,GATEWAY]`;
+  `Ctrl+U` tömmer fältet, `Enter` sparar och `Esc` avbryter. Exempel:
+  `10.0.0.20/24,10`.
+- Portpanelen: `P` väljer först källport och sedan målport för ping. Välj
+  exempelvis NODE-01 `eth1` och NODE-03 `eth0`. För management-gateway används
+  en port på OOB-SW-01 som mål. `Z` avbryter påbörjat portval.
 - Rackläge: `Esc`, `E` eller `Backspace` återgår till golvet.
-- `Q` avslutar i båda lägena.
+- Kylläge: `↑` / `↓` ändrar börvärdet (14–28 °C), `←` / `→` ändrar fläkten
+  (0–100 %), och `R` byter filter. `Esc`, `E` eller `Backspace` går tillbaka.
+- `Q` avslutar spelet.
+- `F5` sparar; `F9` följt av `F9` laddar och ersätter nuvarande spel.
 
 ## Verifiering
 
@@ -148,29 +290,22 @@ cargo test
 cargo check
 ```
 
-Automatiserade tester täcker bland annat förflyttning, lägesbyte, rackval,
-serialisering och rendering.
+Automatiserade tester täcker bland annat förflyttning, U-montering, last,
+temperaturskydd, matningsredundans, POST, kylbalans, filter, PUE,
+serialisering, VLAN, ECMP, OOB, IP-inmatning, underhåll, save/load och rendering.
 
 ## Inte implementerat ännu
 
 Följande delar från arkitekturen återstår:
 
-- Simuleringens `tick()`-loop
-- Automatisk förändring av strömförbrukning
-- Värmeberäkning från effektförbrukning
-- CRAC- och airflow-simulering
-- Spine-leaf-nätverk och routing
-- Kabelvalidering, längdgränser och tray congestion
-- Save/load till disk
-- Domänfel med `thiserror`
-- IPMI-händelser som skapas dynamiskt av simuleringen
+- Detaljerad CRAC- och airflow-simulering
+- Verkliga BGP-sessioner, gateway-routing och inter-VLAN-routing
+- Tray congestion och nätverkstrafik
 - Trait-baserade hårdvaruegenskaper
-- Dynamisk telemetri som förändras över tid
+- Lagringsslitage och mer detaljerad minnesmodell
 
 ## Rekommenderad nästa utvecklingsordning
 
-1. Implementera `WorldState::tick()`.
-2. Lägg till effektförbrukning och värmegenerering för servrar.
-3. Implementera dynamisk telemetri och händelselogg.
-4. Lägg till save/load med `serde_json` och `directories`.
-5. Bygg därefter nätverks-, kabel- och kylsimuleringen stegvis.
+1. Utöka nätverks- och kylsimuleringen stegvis.
+2. Utöka komponentmodellen och inför lagringsslitage.
+3. Bygg ut uppdrag, felgenerering och spelprogression.

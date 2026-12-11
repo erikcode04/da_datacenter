@@ -3,7 +3,7 @@ mod sim;
 mod ui;
 
 use std::io::{self, stdout};
-use std::time::Duration;
+use std::time::{Duration, Instant};
 
 use anyhow::Result;
 use crossterm::{
@@ -40,8 +40,14 @@ fn restore_terminal(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Re
 fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
     let mut world = WorldState::demo();
     let mut app = AppState::default();
+    let tick_interval = Duration::from_secs(1);
+    let mut next_tick = Instant::now() + tick_interval;
 
     loop {
+        while Instant::now() >= next_tick {
+            world.tick();
+            next_tick += tick_interval;
+        }
         terminal.draw(|frame| ui::draw(frame, &world, &mut app))?;
 
         if event::poll(Duration::from_millis(33))? {

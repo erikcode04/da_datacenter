@@ -2,7 +2,9 @@ use std::time::Instant;
 
 use crate::{
     app::CameraState,
-    sim::{Direction as Facing, RackId, Tile, WorldState},
+    sim::{
+        Direction as Facing, PowerState, RackId, SHUTDOWN_TEMP_C, Tile, WARNING_TEMP_C, WorldState,
+    },
 };
 use ratatui::{
     Frame,
@@ -14,7 +16,6 @@ use ratatui::{
 
 const TILE_WIDTH: usize = 8;
 const TILE_HEIGHT: usize = 4;
-const HOT_TEMPERATURE: u8 = 80;
 const OUTLINE: Color = Color::Rgb(18, 20, 28);
 const FLOOR_A: Color = Color::Rgb(42, 48, 60);
 const FLOOR_B: Color = Color::Rgb(48, 55, 68);
@@ -55,7 +56,7 @@ pub fn render(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
     render_map(frame, map, world, camera);
     render_overview(frame, overview, world);
     frame.render_widget(
-        Paragraph::new("[WASD/Pilar] Gå  [E] Inspektera rack  [Q] Avsluta"),
+        Paragraph::new("[WASD/Pilar] Gå [E] Inspektera [F5] Spara [F9] Ladda [Q] Avsluta"),
         footer,
     );
 }
@@ -134,7 +135,7 @@ fn render_map(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
     let offset_y = camera.y.round() as usize;
     let padding_x = width.saturating_sub(map_width) / 2;
     let padding_y = height.saturating_sub(map_height) / 2;
-    let target = world.interactable_in_front();
+    let target = world.interactable_in_front().is_some() || world.cooling_in_front().is_some();
     let buffer = frame.buffer_mut();
 
     for sy in 0..height {
@@ -162,7 +163,7 @@ fn render_map(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
                             .set_bg(RACK_BODY);
                     }
                 }
-                if target.is_some() && (tx, ty) == (world.player.x, world.player.y) {
+                if target && (tx, ty) == (world.player.x, world.player.y) {
                     let corner = match (px, py) {
                         (0, 0) => Some('┌'),
                         (7, 0) => Some('┐'),
@@ -272,17 +273,27 @@ fn pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize, phase: bo
                 _ => base,
             }
         }
-        Some(Tile::CracUnit) => {
+        Some(Tile::CracUnit(id)) => {
+            let unit = world.cooling_units.iter().find(|unit| unit.id == id);
+            let running = unit.is_some_and(|unit| unit.fan_speed_pct > 0.0);
             let rows = [
                 ".OOOOOO.", "OBBBBBBO", "OBDDDBBO", "OBDDBBBO", "OBBBBBBO", "OBDBDBBO", ".OOOOOO.",
                 ".A.W.A..",
             ];
             match rows[py].as_bytes()[px] {
                 b'O' => OUTLINE,
-                b'B' => LIGHT_BLUE,
+                b'B' => {
+                    if unit.is_none() {
+                        ERROR
+                    } else if running {
+                        LIGHT_BLUE
+                    } else {
+                        WALL
+                    }
+                }
                 b'D' => Color::Rgb(63, 94, 112),
-                b'A' if phase => CYAN,
-                b'W' if !phase => CYAN,
+                b'A' if phase && running => CYAN,
+                b'W' if !phase && running => CYAN,
                 _ => base,
             }
         }
@@ -301,23 +312,33 @@ fn rack_label(world: &WorldState, id: RackId) -> String {
 }
 
 fn rack_color(world: &WorldState, id: RackId) -> Color {
-    if !world.racks.iter().any(|rack| rack.id == id) {
+    let Some(rack) = world.racks.iter().find(|rack| rack.id == id) else {
         return ERROR;
-    }
-    let mut nodes = world
-        .nodes
-        .iter()
-        .filter(|node| node.rack_id == id)
-        .peekable();
-    if nodes.peek().is_none() {
+    };
+    let nodes = world.rack_nodes(id);
+    if nodes.is_empty() {
         return WALL;
     }
     let mut color = GOOD;
     for node in nodes {
-        if node.temperature_celsius >= HOT_TEMPERATURE {
+        if node.cpu_temp_c >= SHUTDOWN_TEMP_C
+            || matches!(
+                node.power_state,
+                PowerState::ThermalShutdown | PowerState::Fault
+            )
+        {
             return ERROR;
         }
-        if !node.powered_on {
+        if !node.power_state.is_powered()
+            || node.cpu_temp_c >= WARNING_TEMP_C
+            || node.throttled
+            || !rack.pdu_a.active
+            || !rack.pdu_b.active
+            || !node.psu_a.connected
+            || !node.psu_a.healthy
+            || !node.psu_b.connected
+            || !node.psu_b.healthy
+        {
             color = WARNING;
         }
     }
@@ -326,16 +347,23 @@ fn rack_color(world: &WorldState, id: RackId) -> Color {
 
 fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
     let warnings = world
-        .nodes
+        .racks
         .iter()
-        .filter(|node| !node.powered_on || node.temperature_celsius >= HOT_TEMPERATURE)
+        .filter(|rack| matches!(rack_color(world, rack.id), WARNING | ERROR))
         .count();
+    let total_power = world.thermal.it_power_kw + world.thermal.cooling_power_kw;
     let mut lines = vec![
         Line::from("OMRÅDESSTATUS"),
-        Line::from("Rumstemp: ej simulerad"),
-        Line::from("Effekt: ej simulerad"),
-        Line::from("PUE: ej simulerat"),
-        Line::from(format!("Noder med varning: {warnings}")),
+        Line::from(format!("Rumstemp: {:.1}°C", world.thermal.room_temp_c)),
+        Line::from(format!("Total effekt: {total_power:.2} kW")),
+        Line::from(
+            world
+                .thermal
+                .pue()
+                .map(|pue| format!("PUE: {pue:.2}"))
+                .unwrap_or_else(|| "PUE: -- (ingen IT-last)".to_string()),
+        ),
+        Line::from(format!("Rack med varning: {warnings}")),
         Line::from(""),
         Line::from(format!(
             "Pos: {}, {} | {}",
@@ -354,14 +382,13 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
     match in_front {
         Some(Tile::Rack(id)) => {
             if let Some(rack) = world.racks.iter().find(|rack| rack.id == id) {
-                let nodes: Vec<_> = world
-                    .nodes
+                let nodes = world.rack_nodes(id);
+                let on = nodes
                     .iter()
-                    .filter(|node| node.rack_id == id)
-                    .collect();
-                let on = nodes.iter().filter(|node| node.powered_on).count();
-                let max_temp = nodes.iter().map(|node| node.temperature_celsius).max();
-                lines.push(Line::from(format!("{} | {}U", rack.name, rack.total_units)));
+                    .filter(|node| node.power_state.is_powered())
+                    .count();
+                let max_temp = nodes.iter().map(|node| node.cpu_temp_c).reduce(f32::max);
+                lines.push(Line::from(format!("{} | {}U", rack.label, rack.total_u)));
                 lines.push(Line::from(format!(
                     "{} noder | {} ON / {} OFF",
                     nodes.len(),
@@ -370,7 +397,7 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
                 )));
                 lines.push(Line::from(
                     max_temp
-                        .map(|temp| format!("Max temp: {temp}°C"))
+                        .map(|temp| format!("Max temp: {temp:.1}°C"))
                         .unwrap_or_else(|| "Max temp: --".to_string()),
                 ));
                 lines.push(Line::styled(
@@ -381,9 +408,26 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
                 lines.push(Line::from("Okänt rack"));
             }
         }
-        Some(Tile::CracUnit) => {
-            lines.push(Line::from("CRAC-kylenhet"));
-            lines.push(Line::from("Kylning ej simulerad"));
+        Some(Tile::CracUnit(id)) => {
+            if let Some(unit) = world.cooling_units.iter().find(|unit| unit.id == id) {
+                lines.push(Line::from(format!("CRAC-kylenhet {:02}", id.0 + 1)));
+                lines.push(Line::from(format!(
+                    "Kyla: {:.2} kW",
+                    unit.cooling_capacity_kw
+                )));
+                lines.push(Line::from(
+                    unit.fault
+                        .as_ref()
+                        .map(|fault| format!("FEL: {fault}"))
+                        .unwrap_or_else(|| format!("Filter: {:.1}%", unit.filter_clog_pct)),
+                ));
+                lines.push(Line::styled(
+                    "[E] Öppna kylpanel",
+                    Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+                ));
+            } else {
+                lines.push(Line::from("Okänd kylenhet"));
+            }
         }
         _ => lines.push(Line::from("Inget objekt")),
     }

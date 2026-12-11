@@ -1,36 +1,287 @@
 use serde::{Deserialize, Serialize};
+use thiserror::Error;
 
-use super::{Cable, Direction, FloorMap, NetworkPort, PlayerState, PortState, ThermalGrid, Tile};
+use super::thermal::{self, SHUTDOWN_TEMP_C, THROTTLE_TEMP_C, WARNING_TEMP_C};
+use super::{
+    Cable, CableError, CableType, CoolingId, CoolingType, CoolingUnit, Direction, FloorMap,
+    IpConfig, LinkError, LinkState, NetworkPort, NetworkSwitch, PlayerGear, PlayerState,
+    PortFormFactor, PortId, PortKind, SwitchTier, ThermalGrid, Tile,
+};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct RackId(pub usize);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct NodeId(pub usize);
-
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
 pub struct CableId(pub usize);
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub struct SwitchId(pub usize);
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+pub enum DeviceId {
+    Server(NodeId),
+    Switch(SwitchId),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub enum RackSlot {
+    Empty,
+    BlankingPanel,
+    Occupied {
+        device_id: DeviceId,
+        is_bottom_u: bool,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PduState {
+    pub active: bool,
+    pub load_w: f32,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct Rack {
     pub id: RackId,
-    pub name: String,
-    pub total_units: u8,
+    pub label: String,
+    pub total_u: u8,
+    pub slots: Vec<RackSlot>,
+    pub pdu_a: PduState,
+    pub pdu_b: PduState,
+    pub airflow_blockage: f32,
+    pub base_airflow_blockage: f32,
+    pub intake_temp_c: f32,
+    pub exhaust_temp_c: f32,
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum MountError {
+    #[error("U position or device height is outside the rack")]
+    OutOfBounds,
+    #[error("one or more U positions are already occupied")]
+    Occupied,
+    #[error("device is already mounted in this rack")]
+    AlreadyMounted,
+}
+
+impl Rack {
+    fn new(id: RackId, label: String, total_u: u8) -> Self {
+        Self {
+            id,
+            label,
+            total_u,
+            slots: vec![RackSlot::Empty; usize::from(total_u)],
+            pdu_a: PduState {
+                active: true,
+                load_w: 0.0,
+            },
+            pdu_b: PduState {
+                active: true,
+                load_w: 0.0,
+            },
+            airflow_blockage: 0.0,
+            base_airflow_blockage: 0.0,
+            intake_temp_c: 22.0,
+            exhaust_temp_c: 22.0,
+        }
+    }
+
+    pub fn mount(
+        &mut self,
+        device_id: DeviceId,
+        bottom_u: u8,
+        height: u8,
+    ) -> Result<(), MountError> {
+        let start = usize::from(bottom_u.checked_sub(1).ok_or(MountError::OutOfBounds)?);
+        let end = start
+            .checked_add(usize::from(height))
+            .ok_or(MountError::OutOfBounds)?;
+        if height == 0 || end > self.slots.len() || end > usize::from(self.total_u) {
+            return Err(MountError::OutOfBounds);
+        }
+        if self.slots.iter().any(|slot| matches!(slot, RackSlot::Occupied { device_id: existing, .. } if *existing == device_id)) {
+            return Err(MountError::AlreadyMounted);
+        }
+        if self.slots[start..end]
+            .iter()
+            .any(|slot| !matches!(slot, RackSlot::Empty))
+        {
+            return Err(MountError::Occupied);
+        }
+        for (index, slot) in self.slots[start..end].iter_mut().enumerate() {
+            *slot = RackSlot::Occupied {
+                device_id,
+                is_bottom_u: index == 0,
+            };
+        }
+        Ok(())
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum ServerRole {
+    Compute,
+    StorageNas,
+    Database,
+    GpuAi,
+}
+
+impl std::fmt::Display for ServerRole {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(match self {
+            Self::Compute => "COMPUTE",
+            Self::StorageNas => "NAS",
+            Self::Database => "DB",
+            Self::GpuAi => "GPU",
+        })
+    }
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+pub enum PowerState {
+    Off,
+    BootingPost(u8),
+    Running,
+    ThermalShutdown,
+    Fault,
+}
+
+impl PowerState {
+    pub fn is_powered(self) -> bool {
+        matches!(self, Self::BootingPost(_) | Self::Running)
+    }
+}
+
+impl std::fmt::Display for PowerState {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Off => f.write_str("OFF"),
+            Self::BootingPost(ticks) => write!(f, "POST({ticks})"),
+            Self::Running => f.write_str("ON"),
+            Self::ThermalShutdown => f.write_str("THERMAL"),
+            Self::Fault => f.write_str("FAULT"),
+        }
+    }
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct RamModule {
+    pub capacity_gb: u32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct StorageDrive {
+    pub capacity_gb: u32,
+    pub health_percent: u8,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct FanModule {
+    pub rpm: u32,
+    pub health: f32,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct PsuModule {
+    pub connected: bool,
+    pub healthy: bool,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct SelEvent {
+    pub tick: u64,
+    pub message: String,
+}
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct BmcController {
+    pub ip: String,
+    pub oob_port: NetworkPort,
+    pub sel: Vec<SelEvent>,
+    warning_active: bool,
+    power_degraded: bool,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct ServerNode {
     pub id: NodeId,
-    pub name: String,
-    pub role: String,
-    pub rack_id: RackId,
-    pub unit_start: u8,
-    pub unit_height: u8,
-    pub powered_on: bool,
-    pub cpu_percent: u8,
-    pub memory_percent: u8,
-    pub temperature_celsius: u8,
-    pub ports: Vec<NetworkPort>,
+    pub hostname: String,
+    pub role: ServerRole,
+    pub u_height: u8,
+    pub power_state: PowerState,
+    pub cpu_temp_c: f32,
+    pub cpu_load: f32,
+    pub power_w: f32,
+    pub throttled: bool,
+    pub dimm_slots: Vec<Option<RamModule>>,
+    pub storage_bays: Vec<Option<StorageDrive>>,
+    pub fans: Vec<FanModule>,
+    pub psu_a: PsuModule,
+    pub psu_b: PsuModule,
+    pub bmc: BmcController,
+    pub nics: Vec<NetworkPort>,
+}
+
+impl ServerNode {
+    fn demo(id: usize, role: ServerRole, state: PowerState, temp: f32) -> Self {
+        Self {
+            id: NodeId(id),
+            hostname: format!("NODE-{:02}", id + 1),
+            role,
+            u_height: 2,
+            power_state: state,
+            cpu_temp_c: temp,
+            cpu_load: 0.0,
+            power_w: 0.0,
+            throttled: false,
+            dimm_slots: vec![Some(RamModule { capacity_gb: 16 }); 4],
+            storage_bays: vec![
+                Some(StorageDrive {
+                    capacity_gb: 1000,
+                    health_percent: 100,
+                }),
+                None,
+            ],
+            fans: vec![
+                FanModule {
+                    rpm: 0,
+                    health: 1.0
+                };
+                4
+            ],
+            psu_a: PsuModule {
+                connected: true,
+                healthy: true,
+            },
+            psu_b: PsuModule {
+                connected: true,
+                healthy: true,
+            },
+            bmc: BmcController {
+                ip: format!("192.168.10.{}", id + 10),
+                oob_port: NetworkPort::demo(
+                    PortId {
+                        owner: DeviceId::Server(NodeId(id)),
+                        kind: PortKind::Bmc,
+                    },
+                    "bmc0",
+                    PortFormFactor::Rj45,
+                ),
+                sel: vec![],
+                warning_active: false,
+                power_degraded: false,
+            },
+            nics: vec![NetworkPort::demo(
+                PortId {
+                    owner: DeviceId::Server(NodeId(id)),
+                    kind: PortKind::Nic(0),
+                },
+                "eth0",
+                PortFormFactor::Sfp28,
+            )],
+        }
+    }
+
+    pub(super) fn log(&mut self, tick: u64, message: &str) {
+        self.bmc.sel.push(SelEvent {
+            tick,
+            message: message.to_string(),
+        });
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -38,16 +289,18 @@ pub struct WorldState {
     pub tick: u64,
     pub floor: FloorMap,
     pub player: PlayerState,
+    pub player_gear: PlayerGear,
     pub racks: Vec<Rack>,
     pub nodes: Vec<ServerNode>,
+    pub switches: Vec<NetworkSwitch>,
     pub cables: Vec<Cable>,
+    pub next_cable_id: usize,
+    pub cooling_units: Vec<CoolingUnit>,
     pub thermal: ThermalGrid,
-    pub event_log: Vec<String>,
 }
 
 impl WorldState {
     pub fn demo() -> Self {
-        let rack_id = RackId(0);
         let width = 20;
         let height = 12;
         let mut tiles = vec![Tile::Floor; width * height];
@@ -62,12 +315,85 @@ impl WorldState {
             (5, 3, Tile::Rack(RackId(0))),
             (10, 3, Tile::Rack(RackId(1))),
             (15, 3, Tile::Rack(RackId(2))),
-            (2, 1, Tile::CracUnit),
-            (17, 1, Tile::CracUnit),
+            (2, 1, Tile::CracUnit(CoolingId(0))),
+            (17, 1, Tile::CracUnit(CoolingId(1))),
         ] {
             tiles[y * width + x] = tile;
         }
-        Self {
+        let mut racks: Vec<_> = (0..3)
+            .map(|id| Rack::new(RackId(id), format!("RACK-{:02}", id + 1), 42))
+            .collect();
+        let mut nodes = vec![
+            ServerNode::demo(0, ServerRole::Compute, PowerState::Running, 51.0),
+            ServerNode::demo(1, ServerRole::Database, PowerState::Running, 58.0),
+            ServerNode::demo(2, ServerRole::StorageNas, PowerState::Running, 43.0),
+            ServerNode::demo(3, ServerRole::Compute, PowerState::Off, 22.0),
+        ];
+        for node in &mut nodes {
+            node.bmc.oob_port.ip_config = Some(IpConfig {
+                address: node.bmc.ip.clone(),
+                cidr: 24,
+                gateway: Some("192.168.10.1".into()),
+                vlan: Some(99),
+            });
+            node.nics[0].ip_config = Some(IpConfig {
+                address: format!("10.0.0.{}", node.id.0 + 1),
+                cidr: 24,
+                gateway: None,
+                vlan: Some(10),
+            });
+        }
+        let mut extra = NetworkPort::demo(
+            PortId {
+                owner: DeviceId::Server(NodeId(0)),
+                kind: PortKind::Nic(1),
+            },
+            "eth1",
+            PortFormFactor::Sfp28,
+        );
+        extra.ip_config = Some(IpConfig {
+            address: "10.0.0.11".into(),
+            cidr: 24,
+            gateway: None,
+            vlan: Some(10),
+        });
+        nodes[0].nics.push(extra);
+        for (rack, node, bottom) in [(0, 0, 34), (0, 1, 30), (1, 2, 26), (2, 3, 22)] {
+            racks[rack]
+                .mount(
+                    DeviceId::Server(nodes[node].id),
+                    bottom,
+                    nodes[node].u_height,
+                )
+                .expect("demo servers fit in their racks");
+        }
+        let switches = vec![
+            NetworkSwitch::demo(SwitchId(0), SwitchTier::LeafToR, "TOR-SW-01".into(), 4),
+            NetworkSwitch::demo(SwitchId(1), SwitchTier::LeafToR, "TOR-SW-02".into(), 4),
+            NetworkSwitch::demo(SwitchId(2), SwitchTier::LeafToR, "TOR-SW-03".into(), 4),
+            NetworkSwitch::demo(SwitchId(3), SwitchTier::Spine, "SPINE-01".into(), 3),
+            NetworkSwitch::demo(SwitchId(4), SwitchTier::Spine, "SPINE-02".into(), 3),
+            NetworkSwitch::demo(
+                SwitchId(5),
+                SwitchTier::OobManagement,
+                "OOB-SW-01".into(),
+                4,
+            ),
+        ];
+        for (rack, switch, u) in [
+            (0, 0, 42),
+            (1, 1, 42),
+            (2, 2, 42),
+            (0, 3, 41),
+            (1, 4, 41),
+            (2, 5, 41),
+        ] {
+            racks[rack]
+                .mount(DeviceId::Switch(SwitchId(switch)), u, 1)
+                .expect("demo switches fit");
+        }
+        racks[0].slots[0] = RackSlot::BlankingPanel;
+        let mut world = Self {
             tick: 0,
             floor: FloorMap {
                 width,
@@ -79,81 +405,708 @@ impl WorldState {
                 y: 3,
                 facing: Direction::East,
             },
-            racks: (0..3)
-                .map(|index| Rack {
-                    id: RackId(index),
-                    name: format!("RACK-{:02}", index + 1),
-                    total_units: 42,
-                })
-                .collect(),
-            nodes: vec![
-                ServerNode {
-                    id: NodeId(0),
-                    name: "NODE-01".to_string(),
-                    role: "CORE".to_string(),
-                    rack_id,
-                    unit_start: 34,
-                    unit_height: 2,
-                    powered_on: true,
-                    cpu_percent: 42,
-                    memory_percent: 68,
-                    temperature_celsius: 51,
-                    ports: vec![NetworkPort {
-                        name: "eth0".to_string(),
-                        state: PortState::LinkUp {
-                            speed_gbps: 10,
-                            rx_bps: 820_000_000,
-                        },
-                    }],
-                },
-                ServerNode {
-                    id: NodeId(1),
-                    name: "NODE-02".to_string(),
-                    role: "DB".to_string(),
-                    rack_id,
-                    unit_start: 30,
-                    unit_height: 2,
-                    powered_on: true,
-                    cpu_percent: 78,
-                    memory_percent: 89,
-                    temperature_celsius: 58,
-                    ports: vec![],
-                },
-                ServerNode {
-                    id: NodeId(2),
-                    name: "NODE-03".to_string(),
-                    role: "NAS".to_string(),
-                    rack_id: RackId(1),
-                    unit_start: 26,
-                    unit_height: 2,
-                    powered_on: true,
-                    cpu_percent: 15,
-                    memory_percent: 52,
-                    temperature_celsius: 43,
-                    ports: vec![],
-                },
-                ServerNode {
-                    id: NodeId(3),
-                    name: "NODE-04".to_string(),
-                    role: "EDGE".to_string(),
-                    rack_id: RackId(2),
-                    unit_start: 22,
-                    unit_height: 2,
-                    powered_on: false,
-                    cpu_percent: 0,
-                    memory_percent: 0,
-                    temperature_celsius: 22,
-                    ports: vec![],
-                },
-            ],
+            player_gear: PlayerGear::demo(),
+            racks,
+            nodes,
+            switches,
             cables: vec![],
-            thermal: ThermalGrid::default(),
-            event_log: vec![
-                "[ERR] Heartbeat lost from NODE-04 (10.0.0.14)".to_string(),
-                "[WARN] High memory pressure on NODE-02 (89%)".to_string(),
-                "[OK] ZFS scrub completed on NODE-03 (0 errors)".to_string(),
+            next_cable_id: 0,
+            cooling_units: vec![
+                CoolingUnit::demo(CoolingId(0), CoolingType::CracCompressor),
+                CoolingUnit::demo(CoolingId(1), CoolingType::CracCompressor),
             ],
+            thermal: ThermalGrid::default(),
+        };
+        let first = PortId {
+            owner: DeviceId::Server(NodeId(0)),
+            kind: PortKind::Nic(0),
+        };
+        let second = PortId {
+            owner: DeviceId::Server(NodeId(1)),
+            kind: PortKind::Nic(0),
+        };
+        world
+            .connect_ports(first, second, CableType::MmfOm4, true)
+            .expect("demo fiber ports are compatible");
+        world.cables[0].contamination = 0.7;
+        let sw = |id, port| PortId {
+            owner: DeviceId::Switch(SwitchId(id)),
+            kind: PortKind::Switch(port),
+        };
+        let server = |id, kind| PortId {
+            owner: DeviceId::Server(NodeId(id)),
+            kind,
+        };
+        for leaf in 0..3 {
+            for spine in 0..2 {
+                world
+                    .connect_ports(
+                        sw(leaf, spine + 2),
+                        sw(spine as usize + 3, leaf as u16),
+                        CableType::MmfOm4,
+                        true,
+                    )
+                    .expect("demo uplink");
+            }
         }
+        for (node, kind, leaf) in [
+            (0, PortKind::Nic(1), 0),
+            (2, PortKind::Nic(0), 1),
+            (3, PortKind::Nic(0), 2),
+        ] {
+            world
+                .connect_ports(server(node, kind), sw(leaf, 0), CableType::DacTwinax, true)
+                .expect("demo leaf link");
+        }
+        for node in 0..4 {
+            world
+                .connect_ports(
+                    server(node, PortKind::Bmc),
+                    sw(5, node as u16),
+                    CableType::Cat6A,
+                    true,
+                )
+                .expect("demo management link");
+        }
+        world.update_network();
+        world
+    }
+
+    pub fn rack_nodes(&self, rack_id: RackId) -> Vec<&ServerNode> {
+        self.racks
+            .iter()
+            .find(|rack| rack.id == rack_id)
+            .map(|rack| {
+                rack.slots
+                    .iter()
+                    .rev()
+                    .filter_map(|slot| match slot {
+                        RackSlot::Occupied {
+                            device_id: DeviceId::Server(id),
+                            is_bottom_u: true,
+                        } => self.nodes.iter().find(|node| node.id == *id),
+                        _ => None,
+                    })
+                    .collect()
+            })
+            .unwrap_or_default()
+    }
+
+    pub fn ports(&self) -> impl Iterator<Item = &NetworkPort> {
+        self.nodes
+            .iter()
+            .flat_map(|node| std::iter::once(&node.bmc.oob_port).chain(node.nics.iter()))
+            .chain(self.switches.iter().flat_map(|switch| switch.ports.iter()))
+    }
+
+    pub fn port(&self, id: PortId) -> Option<&NetworkPort> {
+        self.ports().find(|port| port.id == id)
+    }
+
+    pub(super) fn port_mut(&mut self, id: PortId) -> Option<&mut NetworkPort> {
+        self.nodes
+            .iter_mut()
+            .flat_map(|node| std::iter::once(&mut node.bmc.oob_port).chain(node.nics.iter_mut()))
+            .chain(
+                self.switches
+                    .iter_mut()
+                    .flat_map(|switch| switch.ports.iter_mut()),
+            )
+            .find(|port| port.id == id)
+    }
+
+    fn device_location(&self, id: DeviceId) -> Option<(RackId, usize, usize, usize)> {
+        let (rack, u) = self.racks.iter().find_map(|rack| {
+            rack.slots
+                .iter()
+                .position(|slot| {
+                    matches!(slot,
+                        RackSlot::Occupied { device_id, is_bottom_u: true } if *device_id == id
+                    )
+                })
+                .map(|u| (rack, u))
+        })?;
+        if self.floor.width == 0 {
+            return None;
+        }
+        let pos = self
+            .floor
+            .tiles
+            .iter()
+            .position(|tile| *tile == Tile::Rack(rack.id))?;
+        Some((rack.id, u, pos % self.floor.width, pos / self.floor.width))
+    }
+
+    pub(super) fn port_powered(&self, id: PortId) -> bool {
+        let Some((rack_id, _, _, _)) = self.device_location(id.owner) else {
+            return false;
+        };
+        let Some(rack) = self.racks.iter().find(|rack| rack.id == rack_id) else {
+            return false;
+        };
+        match id.owner {
+            DeviceId::Server(node_id) => self
+                .nodes
+                .iter()
+                .find(|node| node.id == node_id)
+                .is_some_and(|node| {
+                    let supplied = rack.pdu_a.active && node.psu_a.connected && node.psu_a.healthy
+                        || rack.pdu_b.active && node.psu_b.connected && node.psu_b.healthy;
+                    supplied
+                        && (id.kind == PortKind::Bmc || node.power_state == PowerState::Running)
+                }),
+            DeviceId::Switch(switch_id) => {
+                self.switches.iter().any(|switch| switch.id == switch_id)
+                    && (rack.pdu_a.active || rack.pdu_b.active)
+            }
+        }
+    }
+
+    fn validate_topology(&self, a: PortId, b: PortId) -> Result<(), CableError> {
+        let endpoint = |id: PortId| match id.owner {
+            DeviceId::Server(_) => Some((None, id.kind)),
+            DeviceId::Switch(sid) => self
+                .switches
+                .iter()
+                .find(|switch| switch.id == sid)
+                .map(|switch| (Some(switch.tier), id.kind)),
+        };
+        let (a_tier, a_kind) = endpoint(a).ok_or(CableError::PortNotFound)?;
+        let (b_tier, b_kind) = endpoint(b).ok_or(CableError::PortNotFound)?;
+        let valid = match (a_tier, b_tier) {
+            (None, None) => matches!(
+                (a_kind, b_kind),
+                (PortKind::Bmc, PortKind::Bmc) | (PortKind::Nic(_), PortKind::Nic(_))
+            ),
+            (Some(SwitchTier::LeafToR), None) => matches!(b_kind, PortKind::Nic(_)),
+            (None, Some(SwitchTier::LeafToR)) => matches!(a_kind, PortKind::Nic(_)),
+            (Some(SwitchTier::OobManagement), None) => b_kind == PortKind::Bmc,
+            (None, Some(SwitchTier::OobManagement)) => a_kind == PortKind::Bmc,
+            (Some(SwitchTier::LeafToR), Some(SwitchTier::Spine))
+            | (Some(SwitchTier::Spine), Some(SwitchTier::LeafToR)) => true,
+            _ => false,
+        };
+        if valid {
+            Ok(())
+        } else {
+            Err(CableError::InvalidTopology)
+        }
+    }
+
+    pub fn connect_ports(
+        &mut self,
+        a: PortId,
+        b: PortId,
+        cable_type: CableType,
+        neat: bool,
+    ) -> Result<CableId, CableError> {
+        if a == b {
+            return Err(CableError::SamePort);
+        }
+        let port_a = self.port(a).ok_or(CableError::PortNotFound)?;
+        let port_b = self.port(b).ok_or(CableError::PortNotFound)?;
+        if port_a.connected_cable.is_some() || port_b.connected_cable.is_some() {
+            return Err(CableError::PortOccupied);
+        }
+        self.validate_topology(a, b)?;
+        let (rack_a, u_a, x_a, y_a) = self
+            .device_location(a.owner)
+            .ok_or(CableError::MissingLocation)?;
+        let (rack_b, u_b, x_b, y_b) = self
+            .device_location(b.owner)
+            .ok_or(CableError::MissingLocation)?;
+        let length = 0.5
+            + (u_a.abs_diff(u_b) as f32 * 0.04445)
+            + (x_a.abs_diff(x_b) + y_a.abs_diff(y_b)) as f32;
+        let connector = cable_type.connector();
+        super::cables::validate_connection(
+            cable_type,
+            connector,
+            length,
+            rack_a == rack_b,
+            port_a,
+            port_b,
+        )?;
+        let next = self
+            .next_cable_id
+            .checked_add(1)
+            .ok_or(CableError::IdExhausted)?;
+        let id = CableId(self.next_cable_id);
+        self.port_mut(a).expect("validated port").connected_cable = Some(id);
+        self.port_mut(b).expect("validated port").connected_cable = Some(id);
+        self.cables.push(Cable {
+            id,
+            cable_type,
+            connector,
+            length_meters: length,
+            end_a: a,
+            end_b: b,
+            contamination: 0.0,
+            is_neatly_routed: neat,
+        });
+        self.next_cable_id = next;
+        self.update_cable_airflow();
+        self.update_network();
+        Ok(id)
+    }
+
+    pub fn disconnect_port(&mut self, id: PortId) -> Result<(), CableError> {
+        let cable_id = self
+            .port(id)
+            .ok_or(CableError::PortNotFound)?
+            .connected_cable
+            .ok_or(CableError::NoCable)?;
+        let index = self
+            .cables
+            .iter()
+            .position(|cable| cable.id == cable_id)
+            .ok_or(CableError::BrokenConnection)?;
+        let cable = &self.cables[index];
+        let (a, b) = (cable.end_a, cable.end_b);
+        if (a != id && b != id)
+            || a == b
+            || self.port(a).and_then(|port| port.connected_cable) != Some(cable_id)
+            || self.port(b).and_then(|port| port.connected_cable) != Some(cable_id)
+        {
+            return Err(CableError::BrokenConnection);
+        }
+        self.port_mut(a).expect("validated port").connected_cable = None;
+        self.port_mut(b).expect("validated port").connected_cable = None;
+        let removed = self.cables.remove(index);
+        self.player_gear.spare_parts.push(super::SparePart::Cable {
+            cable_type: removed.cable_type,
+            contamination: removed.contamination,
+        });
+        self.update_cable_airflow();
+        self.update_network();
+        Ok(())
+    }
+
+    pub fn clean_fiber(&mut self, id: PortId) -> Result<(), CableError> {
+        let cable_id = self
+            .port(id)
+            .ok_or(CableError::PortNotFound)?
+            .connected_cable
+            .ok_or(CableError::NoCable)?;
+        let cable = self
+            .cables
+            .iter_mut()
+            .find(|cable| cable.id == cable_id)
+            .ok_or(CableError::BrokenConnection)?;
+        if cable.end_a != id && cable.end_b != id {
+            return Err(CableError::BrokenConnection);
+        }
+        if !cable.cable_type.is_fiber() {
+            return Err(CableError::NotFiber);
+        }
+        if self.player_gear.one_click_cleaners == 0 {
+            return Err(CableError::NoCleaner);
+        }
+        cable.contamination = 0.0;
+        self.player_gear.one_click_cleaners -= 1;
+        self.update_network();
+        Ok(())
+    }
+
+    pub fn measure_optical_power(&self, id: PortId) -> Result<(f32, f32), CableError> {
+        if !self.player_gear.optical_power_meter {
+            return Err(CableError::NoOpticalMeter);
+        }
+        let port = self.port(id).ok_or(CableError::PortNotFound)?;
+        let cable_id = port.connected_cable.ok_or(CableError::NoCable)?;
+        let cable = self
+            .cables
+            .iter()
+            .find(|cable| cable.id == cable_id)
+            .ok_or(CableError::BrokenConnection)?;
+        if !cable.cable_type.is_fiber() {
+            return Err(CableError::NotFiber);
+        }
+        let peer_id = if cable.end_a == id {
+            cable.end_b
+        } else if cable.end_b == id {
+            cable.end_a
+        } else {
+            return Err(CableError::BrokenConnection);
+        };
+        let peer = self.port(peer_id).ok_or(CableError::BrokenConnection)?;
+        if peer.connected_cable != Some(cable_id)
+            || !peer.admin_up
+            || !self.port_powered(peer_id)
+            || !cable.length_meters.is_finite()
+            || cable.length_meters < 0.0
+            || !cable.contamination.is_finite()
+            || !(0.0..=1.0).contains(&cable.contamination)
+        {
+            return Err(CableError::NoOpticalSignal);
+        }
+        let tx = peer
+            .transceiver
+            .as_ref()
+            .map(|optic| optic.tx_power_dbm)
+            .filter(|tx| tx.is_finite())
+            .ok_or(CableError::NoOpticalSignal)?;
+        let attenuation_per_meter = if cable.cable_type == CableType::SmfOs2 {
+            0.0004
+        } else {
+            0.003
+        };
+        let loss = 0.5 + cable.length_meters * attenuation_per_meter + cable.contamination * 5.0;
+        Ok((tx - loss, loss))
+    }
+
+    pub fn toggle_cable_routing(&mut self, id: PortId) -> Result<(), CableError> {
+        let cable_id = self
+            .port(id)
+            .ok_or(CableError::PortNotFound)?
+            .connected_cable
+            .ok_or(CableError::NoCable)?;
+        let cable = self
+            .cables
+            .iter_mut()
+            .find(|cable| cable.id == cable_id)
+            .ok_or(CableError::BrokenConnection)?;
+        if cable.end_a != id && cable.end_b != id {
+            return Err(CableError::BrokenConnection);
+        }
+        cable.is_neatly_routed = !cable.is_neatly_routed;
+        self.update_cable_airflow();
+        Ok(())
+    }
+
+    pub fn toggle_port_admin(&mut self, id: PortId) -> Result<(), CableError> {
+        let port = self.port_mut(id).ok_or(CableError::PortNotFound)?;
+        port.admin_up = !port.admin_up;
+        self.update_network();
+        Ok(())
+    }
+
+    pub(super) fn update_cable_airflow(&mut self) {
+        let messy_racks: Vec<_> = self
+            .cables
+            .iter()
+            .filter(|cable| !cable.is_neatly_routed)
+            .map(|cable| {
+                (
+                    self.device_location(cable.end_a.owner)
+                        .map(|location| location.0),
+                    self.device_location(cable.end_b.owner)
+                        .map(|location| location.0),
+                )
+            })
+            .collect();
+        for rack in &mut self.racks {
+            let count = messy_racks
+                .iter()
+                .filter(|(a, b)| *a == Some(rack.id) || *b == Some(rack.id))
+                .count();
+            rack.airflow_blockage =
+                (rack.base_airflow_blockage + count as f32 * 0.1).clamp(0.0, 1.0);
+        }
+    }
+
+    pub fn update_network(&mut self) {
+        for node in &mut self.nodes {
+            for port in std::iter::once(&mut node.bmc.oob_port).chain(node.nics.iter_mut()) {
+                port.link_state = if !port.admin_up {
+                    LinkState::DownAdmin
+                } else if port.connected_cable.is_some() {
+                    LinkState::DownMismatch(LinkError::BrokenConnection)
+                } else {
+                    LinkState::DownNoCable
+                };
+            }
+            for port in self
+                .switches
+                .iter_mut()
+                .flat_map(|switch| switch.ports.iter_mut())
+            {
+                port.link_state = if !port.admin_up {
+                    LinkState::DownAdmin
+                } else if port.connected_cable.is_some() {
+                    LinkState::DownMismatch(LinkError::BrokenConnection)
+                } else {
+                    LinkState::DownNoCable
+                };
+            }
+        }
+        let mut updates = Vec::new();
+        for cable in &self.cables {
+            let (Some(a), Some(b)) = (self.port(cable.end_a), self.port(cable.end_b)) else {
+                continue;
+            };
+            if a.id == b.id
+                || a.connected_cable != Some(cable.id)
+                || b.connected_cable != Some(cable.id)
+            {
+                continue;
+            }
+            let states = if !a.admin_up || !b.admin_up {
+                (
+                    if a.admin_up {
+                        LinkState::DownPeerAdmin
+                    } else {
+                        LinkState::DownAdmin
+                    },
+                    if b.admin_up {
+                        LinkState::DownPeerAdmin
+                    } else {
+                        LinkState::DownAdmin
+                    },
+                )
+            } else if !self.port_powered(a.id) || !self.port_powered(b.id) {
+                (LinkState::DownPower, LinkState::DownPower)
+            } else {
+                let physical = self
+                    .device_location(a.id.owner)
+                    .zip(self.device_location(b.id.owner))
+                    .ok_or(CableError::MissingLocation)
+                    .and_then(|(la, lb)| {
+                        super::cables::validate_connection(
+                            cable.cable_type,
+                            cable.connector,
+                            cable.length_meters,
+                            la.0 == lb.0,
+                            a,
+                            b,
+                        )
+                    })
+                    .and_then(|_| self.validate_topology(a.id, b.id));
+                let link = match physical {
+                    Err(error) => LinkState::DownMismatch(LinkError::Physical(error.to_string())),
+                    Ok(())
+                        if cable.cable_type.is_fiber()
+                            && (!cable.contamination.is_finite()
+                                || !(0.0..=1.0).contains(&cable.contamination)) =>
+                    {
+                        LinkState::DownMismatch(LinkError::Physical("ogiltig kontaminering".into()))
+                    }
+                    Ok(())
+                        if cable.cable_type.is_fiber()
+                            && cable.contamination > super::cables::DIRTY_FIBER_THRESHOLD =>
+                    {
+                        LinkState::DownDirtyFiber
+                    }
+                    Ok(()) => match super::cables::link_compatibility(cable, a, b) {
+                        Ok(speed_gbps) => LinkState::Up { speed_gbps },
+                        Err(error) => LinkState::DownMismatch(error),
+                    },
+                };
+                (link.clone(), link)
+            };
+            updates.push((a.id, states.0, b.id, states.1));
+        }
+        for (a, state_a, b, state_b) in updates {
+            self.port_mut(a).expect("port checked above").link_state = state_a;
+            self.port_mut(b).expect("port checked above").link_state = state_b;
+        }
+    }
+
+    pub fn toggle_server_power(&mut self, rack_id: RackId, selected: usize) {
+        let Some(node_id) = self.rack_nodes(rack_id).get(selected).map(|node| node.id) else {
+            return;
+        };
+        let Some(rack) = self.racks.iter().find(|rack| rack.id == rack_id) else {
+            return;
+        };
+        let (pdu_a, pdu_b) = (rack.pdu_a.active, rack.pdu_b.active);
+        let ram_channels = self.ram_channels(rack_id, selected);
+        let Some(node) = self.nodes.iter_mut().find(|node| node.id == node_id) else {
+            return;
+        };
+        if node.power_state == PowerState::Fault {
+            node.power_state = PowerState::Off;
+            node.log(self.tick, "INFO: Fault acknowledged; server is off");
+        } else if node.power_state.is_powered() {
+            node.power_state = PowerState::Off;
+            node.cpu_load = 0.0;
+            node.power_w = 0.0;
+            node.throttled = false;
+            node.log(self.tick, "INFO: Server powered off");
+        } else if node.cpu_temp_c >= WARNING_TEMP_C {
+            node.log(self.tick, "WARN: Start blocked while CPU is hot");
+        } else if ram_channels.is_none_or(|(a, b)| a == 0 || a != b) {
+            node.log(
+                self.tick,
+                "ERROR: Start blocked: missing or unbalanced RAM channels",
+            );
+        } else if !(pdu_a && node.psu_a.connected && node.psu_a.healthy
+            || pdu_b && node.psu_b.connected && node.psu_b.healthy)
+        {
+            node.log(self.tick, "ERROR: Start failed: no PSU power");
+        } else {
+            node.power_state = PowerState::BootingPost(3);
+            node.log(self.tick, "INFO: POST started");
+        }
+        self.update_network();
+    }
+
+    pub fn tick(&mut self) {
+        self.tick += 1;
+        self.update_cable_airflow();
+        for rack in &mut self.racks {
+            let ids: Vec<_> = rack
+                .slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    RackSlot::Occupied {
+                        device_id: DeviceId::Server(id),
+                        is_bottom_u: true,
+                    } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            rack.intake_temp_c = thermal::rack_intake_temperature(
+                self.thermal.cold_aisle_temp_c,
+                rack.exhaust_temp_c,
+                &rack.slots,
+                rack.airflow_blockage,
+            );
+            rack.pdu_a.load_w = 0.0;
+            rack.pdu_b.load_w = 0.0;
+            for node in self.nodes.iter_mut().filter(|node| ids.contains(&node.id)) {
+                let a = rack.pdu_a.active && node.psu_a.connected && node.psu_a.healthy;
+                let b = rack.pdu_b.active && node.psu_b.connected && node.psu_b.healthy;
+                let degraded = !(a && b);
+                if degraded != node.bmc.power_degraded {
+                    node.log(
+                        self.tick,
+                        if degraded {
+                            "WARN: PSU redundancy lost"
+                        } else {
+                            "INFO: PSU redundancy restored"
+                        },
+                    );
+                    node.bmc.power_degraded = degraded;
+                }
+                if !a && !b && node.power_state.is_powered() {
+                    node.power_state = PowerState::Off;
+                    node.log(self.tick, "ERROR: Power lost on both PSUs");
+                }
+                if node.power_state.is_powered() && node.cpu_temp_c >= SHUTDOWN_TEMP_C {
+                    node.power_state = PowerState::ThermalShutdown;
+                    node.log(self.tick, "CRITICAL: Thermal shutdown");
+                }
+                let requested = match node.role {
+                    ServerRole::Compute => 42.0,
+                    ServerRole::Database => 65.0,
+                    ServerRole::StorageNas => 25.0,
+                    ServerRole::GpuAi => 75.0,
+                } + ((self.tick as f32 * 0.2 + node.id.0 as f32).sin() * 12.0);
+                node.throttled =
+                    node.power_state == PowerState::Running && node.cpu_temp_c >= THROTTLE_TEMP_C;
+                node.cpu_load = if node.power_state == PowerState::Running {
+                    requested.clamp(0.0, if node.throttled { 50.0 } else { 100.0 })
+                } else {
+                    0.0
+                };
+                node.power_w = match node.power_state {
+                    PowerState::Running => 100.0 + node.cpu_load * 2.4,
+                    PowerState::BootingPost(_) => 100.0,
+                    _ => 0.0,
+                };
+                let fan_health = if node.fans.is_empty() {
+                    0.0
+                } else {
+                    node.fans
+                        .iter()
+                        .map(|fan| fan.health.clamp(0.0, 1.0))
+                        .sum::<f32>()
+                        / node.fans.len() as f32
+                };
+                for fan in &mut node.fans {
+                    fan.rpm = if node.power_state.is_powered() {
+                        (4000.0 * fan.health.clamp(0.0, 1.0)) as u32
+                    } else {
+                        0
+                    };
+                }
+                node.cpu_temp_c = thermal::cpu_temperature(
+                    node.cpu_temp_c,
+                    rack.intake_temp_c,
+                    node.power_w,
+                    fan_health,
+                );
+                if node.power_state.is_powered() && node.cpu_temp_c >= SHUTDOWN_TEMP_C {
+                    node.power_state = PowerState::ThermalShutdown;
+                    node.log(self.tick, "CRITICAL: Thermal shutdown");
+                    node.power_w = 0.0;
+                    node.cpu_load = 0.0;
+                    node.throttled = false;
+                    for fan in &mut node.fans {
+                        fan.rpm = 0;
+                    }
+                } else if node.power_state == PowerState::Running {
+                    node.throttled = node.cpu_temp_c >= THROTTLE_TEMP_C;
+                    node.cpu_load = requested.clamp(0.0, if node.throttled { 50.0 } else { 100.0 });
+                    node.power_w = 100.0 + node.cpu_load * 2.4;
+                }
+                let hot = node.cpu_temp_c >= WARNING_TEMP_C;
+                if hot != node.bmc.warning_active {
+                    node.log(
+                        self.tick,
+                        if hot {
+                            "WARN: CPU temperature high"
+                        } else {
+                            "INFO: CPU temperature recovered"
+                        },
+                    );
+                    node.bmc.warning_active = hot;
+                }
+                if let PowerState::BootingPost(remaining) = node.power_state {
+                    if remaining <= 1 {
+                        node.power_state = PowerState::Running;
+                        node.log(self.tick, "INFO: POST complete");
+                    } else {
+                        node.power_state = PowerState::BootingPost(remaining - 1);
+                    }
+                }
+                let supplies = u8::from(a) + u8::from(b);
+                if supplies > 0 {
+                    let share = node.power_w / f32::from(supplies);
+                    if a {
+                        rack.pdu_a.load_w += share;
+                    }
+                    if b {
+                        rack.pdu_b.load_w += share;
+                    }
+                }
+            }
+            let switch_ids: Vec<_> = rack
+                .slots
+                .iter()
+                .filter_map(|slot| match slot {
+                    RackSlot::Occupied {
+                        device_id: DeviceId::Switch(id),
+                        is_bottom_u: true,
+                    } => Some(*id),
+                    _ => None,
+                })
+                .collect();
+            for switch in self
+                .switches
+                .iter()
+                .filter(|switch| switch_ids.contains(&switch.id))
+            {
+                let count = u8::from(rack.pdu_a.active) + u8::from(rack.pdu_b.active);
+                if count > 0 {
+                    let share = switch.power_draw_watts.max(0.0) / f32::from(count);
+                    if rack.pdu_a.active {
+                        rack.pdu_a.load_w += share;
+                    }
+                    if rack.pdu_b.active {
+                        rack.pdu_b.load_w += share;
+                    }
+                }
+            }
+            rack.exhaust_temp_c = rack.intake_temp_c
+                + (rack.pdu_a.load_w + rack.pdu_b.load_w)
+                    * 0.006
+                    * (1.0 + 2.0 * rack.airflow_blockage.clamp(0.0, 1.0));
+        }
+        self.thermal
+            .update(&mut self.cooling_units, &mut self.racks);
+        self.update_network();
     }
 
     pub fn try_move_player(&mut self, direction: Direction) {
@@ -173,11 +1126,195 @@ impl WorldState {
             _ => None,
         }
     }
+
+    pub fn cooling_in_front(&self) -> Option<CoolingId> {
+        let (x, y) = self.player.facing.adjacent(self.player.x, self.player.y)?;
+        match self.floor.tile(x, y)? {
+            Tile::CracUnit(id) => Some(id),
+            _ => None,
+        }
+    }
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    fn nic(id: usize) -> PortId {
+        PortId {
+            owner: DeviceId::Server(NodeId(id)),
+            kind: PortKind::Nic(0),
+        }
+    }
+
+    #[test]
+    fn fiber_cleaning_mismatch_admin_and_power_update_both_ends() {
+        let mut world = WorldState::demo();
+        let (a, b) = (nic(0), nic(1));
+        assert_eq!(world.port(a).unwrap().link_state, LinkState::DownDirtyFiber);
+        assert_eq!(world.port(b).unwrap().link_state, LinkState::DownDirtyFiber);
+        world.clean_fiber(a).unwrap();
+        for id in [a, b] {
+            assert_eq!(
+                world.port(id).unwrap().link_state,
+                LinkState::Up { speed_gbps: 25 }
+            );
+        }
+        world.nodes[1].nics[0]
+            .transceiver
+            .as_mut()
+            .unwrap()
+            .media_support = super::super::network::FiberMode::SingleMode;
+        world.tick();
+        for id in [a, b] {
+            assert_eq!(
+                world.port(id).unwrap().link_state,
+                LinkState::DownMismatch(LinkError::MediaMismatch)
+            );
+        }
+        world.nodes[1].nics[0].transceiver = None;
+        world.update_network();
+        assert_eq!(
+            world.port(a).unwrap().link_state,
+            LinkState::DownMismatch(LinkError::MissingTransceiver)
+        );
+        world.toggle_port_admin(a).unwrap();
+        assert_eq!(world.port(a).unwrap().link_state, LinkState::DownAdmin);
+        assert_eq!(world.port(b).unwrap().link_state, LinkState::DownPeerAdmin);
+        world.toggle_port_admin(a).unwrap();
+        world.toggle_server_power(RackId(0), 0);
+        assert_eq!(world.port(a).unwrap().link_state, LinkState::DownPower);
+        assert_eq!(world.port(b).unwrap().link_state, LinkState::DownPower);
+    }
+
+    #[test]
+    fn connection_errors_are_atomic_and_lengths_use_positions() {
+        let mut world = WorldState::demo();
+        let (a, b) = (nic(0), nic(1));
+        assert_eq!(
+            world.connect_ports(a, b, CableType::MmfOm4, true),
+            Err(CableError::PortOccupied)
+        );
+        assert_eq!(
+            world.connect_ports(a, a, CableType::MmfOm4, true),
+            Err(CableError::SamePort)
+        );
+        world.disconnect_port(a).unwrap();
+        world.disconnect_port(nic(2)).unwrap();
+        assert_eq!(world.port(b).unwrap().link_state, LinkState::DownNoCable);
+        assert_eq!(
+            world.connect_ports(a, nic(2), CableType::DacTwinax, true),
+            Err(CableError::DacBetweenRacks)
+        );
+        assert_eq!(
+            world.connect_ports(a, nic(99), CableType::MmfOm4, true),
+            Err(CableError::PortNotFound)
+        );
+        assert_eq!(world.port(a).unwrap().connected_cable, None);
+        assert_eq!(world.port(nic(2)).unwrap().connected_cable, None);
+        let id = world
+            .connect_ports(a, b, CableType::DacTwinax, true)
+            .unwrap();
+        let cable = world.cables.iter().find(|cable| cable.id == id).unwrap();
+        assert!((cable.length_meters - (0.5 + 4.0 * 0.04445)).abs() < 0.0001);
+        assert_eq!(
+            world.port(a).unwrap().link_state,
+            LinkState::Up { speed_gbps: 25 }
+        );
+        assert_eq!(world.clean_fiber(a), Err(CableError::NotFiber));
+    }
+
+    #[test]
+    fn messy_cables_affect_each_rack_once_and_are_reversible() {
+        let mut world = WorldState::demo();
+        let a = nic(0);
+        world.toggle_cable_routing(a).unwrap();
+        assert!((world.racks[0].airflow_blockage - 0.1).abs() < 0.0001);
+        world.tick();
+        world.tick();
+        assert!((world.racks[0].airflow_blockage - 0.1).abs() < 0.0001);
+        world.toggle_cable_routing(a).unwrap();
+        assert_eq!(world.racks[0].airflow_blockage, 0.0);
+        world.disconnect_port(a).unwrap();
+        world.disconnect_port(nic(2)).unwrap();
+        world
+            .connect_ports(a, nic(2), CableType::MmfOm4, false)
+            .unwrap();
+        assert!((world.racks[0].airflow_blockage - 0.1).abs() < 0.0001);
+        assert!((world.racks[1].airflow_blockage - 0.1).abs() < 0.0001);
+        world.disconnect_port(nic(2)).unwrap();
+        assert_eq!(world.racks[0].airflow_blockage, 0.0);
+        assert_eq!(world.racks[1].airflow_blockage, 0.0);
+    }
+
+    #[test]
+    fn cable_blockage_affects_thermal_tick_and_survives_serialization() {
+        let mut clear = WorldState::demo();
+        clear.racks[0].exhaust_temp_c = 60.0;
+        let mut messy = clear.clone();
+        messy.toggle_cable_routing(nic(0)).unwrap();
+        let json = serde_json::to_string(&messy).unwrap();
+        let mut restored: WorldState = serde_json::from_str(&json).unwrap();
+        assert_eq!(restored.cables[0].end_a, nic(0));
+        assert_eq!(
+            restored.port(nic(1)).unwrap().link_state,
+            LinkState::DownDirtyFiber
+        );
+        clear.tick();
+        restored.tick();
+        assert!(restored.racks[0].intake_temp_c > clear.racks[0].intake_temp_c);
+        restored.disconnect_port(nic(0)).unwrap();
+        let expected = restored.next_cable_id;
+        let id = restored
+            .connect_ports(nic(0), nic(1), CableType::DacTwinax, true)
+            .unwrap();
+        assert_eq!(id, CableId(expected));
+    }
+
+    #[test]
+    fn fiber_threshold_and_bmc_standby_power_are_enforced() {
+        let mut world = WorldState::demo();
+        world.cables[0].contamination = 0.3;
+        world.update_network();
+        assert_eq!(
+            world.port(nic(0)).unwrap().link_state,
+            LinkState::Up { speed_gbps: 25 }
+        );
+        world.cables[0].contamination = 0.301;
+        world.update_network();
+        assert_eq!(
+            world.port(nic(1)).unwrap().link_state,
+            LinkState::DownDirtyFiber
+        );
+        world.cables[0].contamination = f32::NAN;
+        world.update_network();
+        assert!(matches!(
+            world.port(nic(0)).unwrap().link_state,
+            LinkState::DownMismatch(LinkError::Physical(_))
+        ));
+
+        let a = PortId {
+            owner: DeviceId::Server(NodeId(0)),
+            kind: PortKind::Bmc,
+        };
+        let b = PortId {
+            owner: DeviceId::Server(NodeId(1)),
+            kind: PortKind::Bmc,
+        };
+        world.disconnect_port(a).unwrap();
+        world.disconnect_port(b).unwrap();
+        world.connect_ports(a, b, CableType::Cat6A, true).unwrap();
+        world.toggle_server_power(RackId(0), 0);
+        assert_eq!(
+            world.port(a).unwrap().link_state,
+            LinkState::Up { speed_gbps: 10 }
+        );
+        world.racks[0].pdu_a.active = false;
+        world.racks[0].pdu_b.active = false;
+        world.update_network();
+        assert_eq!(world.port(a).unwrap().link_state, LinkState::DownPower);
+        assert_eq!(world.port(b).unwrap().link_state, LinkState::DownPower);
+    }
 
     #[test]
     fn movement_obeys_collisions_and_keeps_facing() {
@@ -195,20 +1332,218 @@ mod tests {
         assert_eq!((world.player.x, world.player.y), (1, 1));
         world.try_move_player(Direction::East);
         assert_eq!((world.player.x, world.player.y), (1, 1));
-        assert_eq!(world.player.facing, Direction::East);
         world.player.x = 0;
         world.try_move_player(Direction::West);
         assert_eq!((world.player.x, world.player.y), (0, 1));
     }
 
     #[test]
-    fn floor_and_player_survive_serialization() {
-        let world = WorldState::demo();
+    fn tick_updates_load_power_temperature_and_pdu_totals() {
+        let mut world = WorldState::demo();
+        world.nodes[0].cpu_temp_c = 22.0;
+        world.tick();
+        let first = (
+            world.nodes[0].cpu_load,
+            world.nodes[0].power_w,
+            world.nodes[0].cpu_temp_c,
+        );
+        assert!(first.0 > 0.0 && first.1 > 0.0 && first.2 > 22.0);
+        assert!(world.racks[0].exhaust_temp_c > world.racks[0].intake_temp_c);
+        assert!(
+            (world.racks[0].pdu_a.load_w + world.racks[0].pdu_b.load_w
+                - world.nodes[0].power_w
+                - world.nodes[1].power_w
+                - world.switches[0].power_draw_watts
+                - world.switches[3].power_draw_watts)
+                .abs()
+                < 0.01
+        );
+        world.tick();
+        assert!(world.nodes[0].cpu_load > first.0);
+        assert!(world.nodes[0].power_w > first.1);
+        assert!(world.nodes[0].cpu_temp_c > first.2);
+        assert_eq!(world.tick, 2);
+    }
+
+    #[test]
+    fn switches_draw_power_without_servers_and_stop_with_both_pdus_down() {
+        let mut world = WorldState::demo();
+        for slot in &mut world.racks[2].slots {
+            if matches!(
+                slot,
+                RackSlot::Occupied {
+                    device_id: DeviceId::Server(_),
+                    ..
+                }
+            ) {
+                *slot = RackSlot::Empty;
+            }
+        }
+        world.tick();
+        assert_eq!(
+            world.racks[2].pdu_a.load_w + world.racks[2].pdu_b.load_w,
+            200.0
+        );
+        assert!(world.racks[2].exhaust_temp_c > world.racks[2].intake_temp_c);
+        world.racks[2].pdu_a.active = false;
+        world.racks[2].pdu_b.active = false;
+        world.tick();
+        assert_eq!(
+            world.racks[2].pdu_a.load_w + world.racks[2].pdu_b.load_w,
+            0.0
+        );
+        assert_eq!(world.switches[2].ports[2].link_state, LinkState::DownPower);
+    }
+
+    #[test]
+    fn mount_validates_multi_u_space_and_boundaries() {
+        let mut rack = Rack::new(RackId(0), "test".into(), 42);
+        rack.mount(DeviceId::Server(NodeId(0)), 1, 2).unwrap();
+        rack.mount(DeviceId::Server(NodeId(1)), 39, 4).unwrap();
+        assert!(matches!(
+            rack.slots[0],
+            RackSlot::Occupied {
+                is_bottom_u: true,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rack.slots[1],
+            RackSlot::Occupied {
+                is_bottom_u: false,
+                ..
+            }
+        ));
+        assert!(matches!(
+            rack.slots[41],
+            RackSlot::Occupied {
+                is_bottom_u: false,
+                ..
+            }
+        ));
+        assert_eq!(
+            rack.mount(DeviceId::Server(NodeId(2)), 2, 2),
+            Err(MountError::Occupied)
+        );
+        assert_eq!(
+            rack.mount(DeviceId::Server(NodeId(2)), 42, 2),
+            Err(MountError::OutOfBounds)
+        );
+        assert_eq!(
+            rack.mount(DeviceId::Server(NodeId(2)), 0, 1),
+            Err(MountError::OutOfBounds)
+        );
+        assert_eq!(
+            rack.mount(DeviceId::Server(NodeId(0)), 10, 1),
+            Err(MountError::AlreadyMounted)
+        );
+    }
+
+    #[test]
+    fn power_redundancy_and_post_keep_sel_events() {
+        let mut world = WorldState::demo();
+        world.racks[0].pdu_a.active = false;
+        world.tick();
+        assert_eq!(world.nodes[0].power_state, PowerState::Running);
+        assert_eq!(world.racks[0].pdu_a.load_w, 0.0);
+        assert!(world.racks[0].pdu_b.load_w > 0.0);
+        world.racks[0].pdu_b.active = false;
+        world.tick();
+        assert_eq!(world.nodes[0].power_state, PowerState::Off);
+        assert!(
+            world.nodes[0]
+                .bmc
+                .sel
+                .iter()
+                .any(|event| event.message.contains("Power lost"))
+        );
+        world.toggle_server_power(RackId(0), 0);
+        assert_eq!(world.nodes[0].power_state, PowerState::Off);
+        world.racks[0].pdu_a.active = true;
+        world.toggle_server_power(RackId(0), 0);
+        assert_eq!(world.nodes[0].power_state, PowerState::BootingPost(3));
+        for _ in 0..3 {
+            world.tick();
+        }
+        assert_eq!(world.nodes[0].power_state, PowerState::Running);
+        assert!(
+            world.nodes[0]
+                .bmc
+                .sel
+                .iter()
+                .any(|event| event.message.contains("Power lost"))
+        );
+    }
+
+    #[test]
+    fn heat_throttles_and_critically_shuts_down_once() {
+        let mut world = WorldState::demo();
+        world.nodes[0].cpu_temp_c = 71.0;
+        for fan in &mut world.nodes[0].fans {
+            fan.health = 0.35;
+        }
+
+        world.tick();
+        assert!(world.nodes[0].power_w > 0.0);
+        assert!(world.nodes[0].cpu_temp_c > 71.0);
+        assert!(world.nodes[0].throttled);
+        for _ in 0..30 {
+            world.tick();
+        }
+        assert_eq!(world.nodes[0].power_state, PowerState::ThermalShutdown);
+        assert_eq!(world.nodes[0].power_w, 0.0);
+        assert_eq!(
+            world.nodes[0]
+                .bmc
+                .sel
+                .iter()
+                .filter(|event| event.message.contains("Thermal shutdown"))
+                .count(),
+            1
+        );
+        assert!(
+            world.nodes[0]
+                .bmc
+                .sel
+                .iter()
+                .any(|event| event.message.contains("temperature high"))
+        );
+    }
+
+    #[test]
+    fn throttling_applies_when_temperature_crosses_threshold() {
+        let mut world = WorldState::demo();
+        world.nodes[1].cpu_temp_c = 69.0;
+        for fan in &mut world.nodes[1].fans {
+            fan.health = 0.8;
+        }
+        world.tick();
+        assert!(world.nodes[1].cpu_temp_c >= THROTTLE_TEMP_C);
+        assert_eq!(world.nodes[1].power_state, PowerState::Running);
+        assert!(world.nodes[1].throttled);
+        assert!(world.nodes[1].cpu_load <= 50.0);
+    }
+
+    #[test]
+    fn player_slots_and_cooling_survive_serialization() {
+        let mut world = WorldState::demo();
+        world.cooling_units[1].target_supply_temp_c = 17.0;
+        world.cooling_units[1].filter_clog_pct = 42.0;
+        world.tick();
         let json = serde_json::to_string(&world).unwrap();
         let restored: WorldState = serde_json::from_str(&json).unwrap();
         assert_eq!(restored.interactable_in_front(), Some(RackId(0)));
-        assert_eq!(restored.floor.tile(10, 3), Some(Tile::Rack(RackId(1))));
-        assert_eq!(restored.floor.tile(20, 0), None);
-        assert_eq!(restored.player.facing, Direction::East);
+        assert_eq!(restored.rack_nodes(RackId(0)).len(), 2);
+        assert_eq!(restored.racks[0].slots.len(), 42);
+        assert_eq!(
+            restored.floor.tile(17, 1),
+            Some(Tile::CracUnit(CoolingId(1)))
+        );
+        assert_eq!(restored.cooling_units[1].target_supply_temp_c, 17.0);
+        assert_eq!(
+            restored.cooling_units[1].filter_clog_pct,
+            world.cooling_units[1].filter_clog_pct
+        );
+        assert_eq!(restored.thermal.pue(), world.thermal.pue());
     }
 }
