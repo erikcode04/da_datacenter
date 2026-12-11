@@ -1,4 +1,7 @@
-use crossterm::event::{KeyCode, KeyEvent, KeyEventKind};
+use crossterm::event::{
+    KeyCode, KeyEvent, KeyEventKind, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+};
+use ratatui::layout::Rect;
 use std::time::Instant;
 
 use crate::sim::{
@@ -20,10 +23,44 @@ pub enum AppMode {
         rack_id: RackId,
         selected_node_index: usize,
     },
+    Server {
+        rack_id: RackId,
+        selected_node_index: usize,
+    },
     Repair {
         rack_id: RackId,
         selected_node_index: usize,
     },
+}
+
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum ServerViewSide {
+    #[default]
+    Front,
+    Rear,
+}
+
+#[derive(Debug, Default)]
+pub struct ServerHitboxes {
+    pub flip: Option<Rect>,
+    pub lcd: Option<Rect>,
+    pub power: Option<Rect>,
+    pub ports: Vec<(PortId, Rect)>,
+}
+
+#[derive(Debug)]
+pub struct ServerIpInput {
+    pub port: PortId,
+    pub buffer: String,
+}
+
+#[derive(Debug, Default)]
+pub struct ServerUi {
+    pub side: ServerViewSide,
+    pub selected: usize,
+    pub input: Option<ServerIpInput>,
+    pub message: String,
+    pub hitboxes: ServerHitboxes,
 }
 
 #[derive(Debug)]
@@ -57,6 +94,7 @@ pub struct AppState {
     pub camera: CameraState,
     pub rack_scroll: Option<usize>,
     pub network: NetworkUi,
+    pub server: ServerUi,
     pub repair_selected: usize,
     pub repair_message: String,
     pub repair_confirm: Option<RepairAction>,
@@ -76,6 +114,9 @@ impl AppState {
     pub fn handle_key(&mut self, world: &mut WorldState, key: KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
+        }
+        if key.code == KeyCode::Char('c') && key.modifiers.contains(KeyModifiers::CONTROL) {
+            return true;
         }
         if key.code == KeyCode::F(5) {
             self.confirm_load = false;
@@ -109,6 +150,47 @@ impl AppState {
         }
         self.confirm_load = false;
         self.notice = None;
+        if self.server.input.is_some() && matches!(self.mode, AppMode::Server { .. }) {
+            match key.code {
+                KeyCode::Esc => {
+                    self.server.input = None;
+                    self.server.message = "IP-redigering avbruten.".into();
+                }
+                KeyCode::Backspace => {
+                    if let Some(input) = &mut self.server.input {
+                        input.buffer.pop();
+                    }
+                }
+                KeyCode::Char('u') if key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(input) = &mut self.server.input {
+                        input.buffer.clear();
+                    }
+                }
+                KeyCode::Char(c) if !key.modifiers.contains(KeyModifiers::CONTROL) => {
+                    if let Some(input) = &mut self.server.input {
+                        input.buffer.push(c);
+                    }
+                }
+                KeyCode::Enter => {
+                    if let Some(input) = &self.server.input {
+                        let result = parse_ip_config(&input.buffer).and_then(|config| {
+                            world
+                                .configure_port_ip(input.port, config)
+                                .map_err(|error| error.to_string())
+                        });
+                        match result {
+                            Ok(()) => {
+                                self.server.input = None;
+                                self.server.message = "IP-konfiguration sparad.".into();
+                            }
+                            Err(error) => self.server.message = format!("Ogiltig IP: {error}"),
+                        }
+                    }
+                }
+                _ => {}
+            }
+            return false;
+        }
         if self.network.ip_input.is_some() && matches!(self.mode, AppMode::Network { .. }) {
             match key.code {
                 KeyCode::Esc => {
@@ -232,22 +314,20 @@ impl AppState {
                         world.toggle_server_power(*rack_id, *selected_node_index);
                     }
                     KeyCode::Char('n' | 'N') => {
-                        let node = world
+                        if world
                             .rack_nodes(*rack_id)
                             .get(*selected_node_index)
-                            .map(|node| node.id);
-                        self.network = NetworkUi::default();
-                        self.network.selected = world
-                            .ports()
-                            .position(|port| {
-                                Some(port.id.owner) == node.map(crate::sim::DeviceId::Server)
-                                    && matches!(port.id.kind, crate::sim::PortKind::Nic(_))
-                            })
-                            .unwrap_or(0);
-                        self.mode = AppMode::Network {
-                            rack_id: *rack_id,
-                            selected_node_index: *selected_node_index,
-                        };
+                            .is_some()
+                        {
+                            self.server = ServerUi::default();
+                            self.network = NetworkUi::default();
+                            self.mode = AppMode::Server {
+                                rack_id: *rack_id,
+                                selected_node_index: *selected_node_index,
+                            };
+                        } else {
+                            self.notice = Some("Ingen server är vald.".into());
+                        }
                     }
                     KeyCode::Char('b' | 'B') => {
                         self.repair_selected = 0;
@@ -292,6 +372,81 @@ impl AppState {
                     }
                 }
             },
+            AppMode::Server {
+                rack_id,
+                selected_node_index,
+            } => {
+                let rack_id = *rack_id;
+                let selected_node_index = *selected_node_index;
+                let ports = server_ports(world, rack_id, selected_node_index);
+                let selected = ports.get(self.server.selected).copied();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Backspace => {
+                        self.server.hitboxes = ServerHitboxes::default();
+                        self.mode = AppMode::Inspect {
+                            rack_id,
+                            selected_node_index,
+                        };
+                    }
+                    KeyCode::Tab => self.flip_server(),
+                    KeyCode::Left | KeyCode::Up if !ports.is_empty() => {
+                        self.server.selected = self
+                            .server
+                            .selected
+                            .checked_sub(1)
+                            .unwrap_or(ports.len() - 1);
+                        self.server.message.clear();
+                    }
+                    KeyCode::Right | KeyCode::Down if !ports.is_empty() => {
+                        self.server.selected = (self.server.selected + 1) % ports.len();
+                        self.server.message.clear();
+                    }
+                    KeyCode::Char('i' | 'I') if self.server.side == ServerViewSide::Front => {
+                        self.start_server_ip_edit(world, selected);
+                    }
+                    KeyCode::Char(' ') if self.server.side == ServerViewSide::Front => {
+                        self.toggle_server_power(world, rack_id, selected_node_index);
+                    }
+                    KeyCode::Char('l' | 'L') if self.server.side == ServerViewSide::Rear => {
+                        self.open_port_list(
+                            world,
+                            rack_id,
+                            selected_node_index,
+                            selected,
+                            false,
+                            false,
+                        );
+                    }
+                    KeyCode::Enter if self.server.side == ServerViewSide::Rear => {
+                        self.open_port_list(
+                            world,
+                            rack_id,
+                            selected_node_index,
+                            selected,
+                            true,
+                            false,
+                        );
+                    }
+                    KeyCode::Char('p' | 'P') if self.server.side == ServerViewSide::Rear => {
+                        self.open_port_list(
+                            world,
+                            rack_id,
+                            selected_node_index,
+                            selected,
+                            false,
+                            true,
+                        );
+                    }
+                    code if self.server.side == ServerViewSide::Rear => {
+                        if let Some(id) = selected {
+                            if let Some(message) = port_action(world, id, code) {
+                                self.server.message = message;
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             AppMode::Network {
                 rack_id,
                 selected_node_index,
@@ -301,7 +456,8 @@ impl AppState {
                 match key.code {
                     KeyCode::Esc | KeyCode::Backspace => {
                         self.network.source = None;
-                        self.mode = AppMode::Inspect {
+                        self.network.ping_source = None;
+                        self.mode = AppMode::Server {
                             rack_id: *rack_id,
                             selected_node_index: *selected_node_index,
                         };
@@ -354,29 +510,13 @@ impl AppState {
                         self.network.ping_source = None;
                         self.network.message = "Val av kabelände avbrutet.".into();
                     }
-                    KeyCode::Char('g' | 'G') => {
-                        if let Some(id) = selected {
-                            self.network.message = match world.replace_transceiver(id) {
-                                Ok(()) => "Transceiver utbytt.".into(),
-                                Err(error) => format!("Byte misslyckades: {error}"),
-                            };
-                        }
-                    }
                     KeyCode::Char('i' | 'I') => {
                         if let Some(id) = selected {
                             self.network.ip_input = Some(
                                 world
                                     .port(id)
                                     .and_then(|port| port.ip_config.as_ref())
-                                    .map(|ip| {
-                                        format!(
-                                            "{}/{},{},{}",
-                                            ip.address,
-                                            ip.cidr,
-                                            ip.vlan.map(|v| v.to_string()).unwrap_or_default(),
-                                            ip.gateway.as_deref().unwrap_or("")
-                                        )
-                                    })
+                                    .map(format_ip_config)
                                     .unwrap_or_default(),
                             );
                             self.network.message =
@@ -413,24 +553,11 @@ impl AppState {
                             }
                         }
                     }
-                    KeyCode::Char('x' | 'X' | 'c' | 'C' | 'a' | 'A' | 'v' | 'V') => {
+                    KeyCode::Char('x' | 'X' | 'c' | 'C' | 'a' | 'A' | 'v' | 'V' | 'g' | 'G') => {
                         if let Some(id) = selected {
-                            let (result, message) = match key.code {
-                                KeyCode::Char('x' | 'X') => {
-                                    (world.disconnect_port(id), "Kabel frånkopplad.")
-                                }
-                                KeyCode::Char('c' | 'C') => {
-                                    (world.clean_fiber(id), "Fibern rengjord.")
-                                }
-                                KeyCode::Char('v' | 'V') => {
-                                    (world.toggle_cable_routing(id), "Kabeldragningen ändrad.")
-                                }
-                                _ => (world.toggle_port_admin(id), "Portens adminstatus ändrad."),
-                            };
-                            self.network.message = match result {
-                                Ok(()) => message.into(),
-                                Err(error) => format!("Åtgärden misslyckades: {error}"),
-                            };
+                            if let Some(message) = port_action(world, id, key.code) {
+                                self.network.message = message;
+                            }
                         }
                     }
                     _ => {}
@@ -507,8 +634,181 @@ impl AppState {
         }
         false
     }
+
+    fn flip_server(&mut self) {
+        self.server.side = match self.server.side {
+            ServerViewSide::Front => ServerViewSide::Rear,
+            ServerViewSide::Rear => ServerViewSide::Front,
+        };
+        self.server.hitboxes = ServerHitboxes::default();
+        self.server.message.clear();
+    }
+
+    fn start_server_ip_edit(&mut self, world: &WorldState, port: Option<PortId>) {
+        if let Some(port) = port {
+            self.server.input = Some(ServerIpInput {
+                port,
+                buffer: world
+                    .port(port)
+                    .and_then(|p| p.ip_config.as_ref())
+                    .map(format_ip_config)
+                    .unwrap_or_default(),
+            });
+            self.server.message = "IP/CIDR,VLAN[,GATEWAY] — Enter sparar, Esc avbryter".into();
+        } else {
+            self.server.message = "Servern saknar portar.".into();
+        }
+    }
+
+    fn toggle_server_power(&mut self, world: &mut WorldState, rack_id: RackId, selected: usize) {
+        world.toggle_server_power(rack_id, selected);
+        self.server.message = world
+            .rack_nodes(rack_id)
+            .get(selected)
+            .and_then(|node| node.bmc.sel.last())
+            .map(|event| event.message.clone())
+            .unwrap_or_else(|| "Servern finns inte.".into());
+    }
+
+    fn open_port_list(
+        &mut self,
+        world: &WorldState,
+        rack_id: RackId,
+        selected_node_index: usize,
+        port: Option<PortId>,
+        connect: bool,
+        ping: bool,
+    ) {
+        let Some(port) = port else {
+            self.server.message = "Servern saknar portar.".into();
+            return;
+        };
+        if connect
+            && world
+                .port(port)
+                .is_some_and(|p| p.connected_cable.is_some())
+        {
+            self.server.message = "Porten är redan ansluten. Koppla loss med X först.".into();
+            return;
+        }
+        let Some(index) = world.ports().position(|p| p.id == port) else {
+            self.server.message = "Porten finns inte längre.".into();
+            return;
+        };
+        self.network.selected = index;
+        self.network.source = connect.then_some(port);
+        self.network.ping_source = ping.then_some(port);
+        self.network.message = if connect {
+            "Välj andra änden och tryck Enter."
+        } else if ping {
+            "Välj målport och tryck P."
+        } else {
+            ""
+        }
+        .into();
+        self.server.hitboxes = ServerHitboxes::default();
+        self.mode = AppMode::Network {
+            rack_id,
+            selected_node_index,
+        };
+    }
+
+    pub fn handle_mouse(&mut self, world: &mut WorldState, event: MouseEvent) {
+        if event.kind != MouseEventKind::Down(MouseButton::Left) {
+            return;
+        }
+        self.confirm_load = false;
+        self.notice = None;
+        let AppMode::Server {
+            rack_id,
+            selected_node_index,
+        } = self.mode
+        else {
+            return;
+        };
+        if self.server.input.is_some() {
+            return;
+        }
+        let contains = |rect: Rect| {
+            event.column >= rect.x
+                && event.column < rect.right()
+                && event.row >= rect.y
+                && event.row < rect.bottom()
+        };
+        if self.server.hitboxes.flip.is_some_and(contains) {
+            self.flip_server();
+        } else if self.server.side == ServerViewSide::Front
+            && self.server.hitboxes.lcd.is_some_and(contains)
+        {
+            let port = server_ports(world, rack_id, selected_node_index)
+                .get(self.server.selected)
+                .copied();
+            self.start_server_ip_edit(world, port);
+        } else if self.server.side == ServerViewSide::Front
+            && self.server.hitboxes.power.is_some_and(contains)
+        {
+            self.toggle_server_power(world, rack_id, selected_node_index);
+        } else if self.server.side == ServerViewSide::Rear {
+            if let Some((id, _)) = self
+                .server
+                .hitboxes
+                .ports
+                .iter()
+                .find(|(_, rect)| contains(*rect))
+            {
+                if let Some(index) = server_ports(world, rack_id, selected_node_index)
+                    .iter()
+                    .position(|port| port == id)
+                {
+                    self.server.selected = index;
+                    self.server.message.clear();
+                }
+            }
+        }
+    }
 }
 
+pub fn server_ports(world: &WorldState, rack_id: RackId, selected: usize) -> Vec<PortId> {
+    world
+        .rack_nodes(rack_id)
+        .get(selected)
+        .map(|node| {
+            std::iter::once(node.bmc.oob_port.id)
+                .chain(node.nics.iter().map(|port| port.id))
+                .collect()
+        })
+        .unwrap_or_default()
+}
+
+fn format_ip_config(ip: &IpConfig) -> String {
+    format!(
+        "{}/{},{},{}",
+        ip.address,
+        ip.cidr,
+        ip.vlan.map(|v| v.to_string()).unwrap_or_default(),
+        ip.gateway.as_deref().unwrap_or("")
+    )
+}
+
+fn port_action(world: &mut WorldState, id: PortId, code: KeyCode) -> Option<String> {
+    if matches!(code, KeyCode::Char('g' | 'G')) {
+        return Some(match world.replace_transceiver(id) {
+            Ok(()) => "Transceiver utbytt.".into(),
+            Err(error) => format!("Byte misslyckades: {error}"),
+        });
+    }
+    let (result, message) = match code {
+        KeyCode::Char('x' | 'X') => (world.disconnect_port(id), "Kabel frånkopplad."),
+        KeyCode::Char('c' | 'C') => (world.clean_fiber(id), "Fibern rengjord."),
+        KeyCode::Char('v' | 'V') => (world.toggle_cable_routing(id), "Kabeldragningen ändrad."),
+        KeyCode::Char('a' | 'A') => (world.toggle_port_admin(id), "Portens adminstatus ändrad."),
+        _ => return None,
+    };
+    Some(match result {
+        Ok(()) => message.into(),
+        Err(error) => format!("Åtgärden misslyckades: {error}"),
+    })
+}
 fn parse_ip_config(input: &str) -> Result<IpConfig, String> {
     let fields: Vec<_> = input.split(',').map(str::trim).collect();
     if fields.len() < 2 || fields.len() > 3 {
@@ -544,14 +844,34 @@ mod tests {
         let mut app = AppState::default();
         press(&mut app, &mut world, KeyCode::Char('e'));
         press(&mut app, &mut world, KeyCode::Char('n'));
-        assert!(matches!(app.mode, AppMode::Network { .. }));
+        press(&mut app, &mut world, KeyCode::Tab);
+        press(&mut app, &mut world, KeyCode::Right);
         press(&mut app, &mut world, KeyCode::Char('c'));
         assert_eq!(
             world.nodes[0].nics[0].link_state,
             crate::sim::LinkState::Up { speed_gbps: 25 }
         );
+        let cable_id = world.nodes[0].nics[0].connected_cable.unwrap();
+        let was_neat = world
+            .cables
+            .iter()
+            .find(|c| c.id == cable_id)
+            .unwrap()
+            .is_neatly_routed;
+        press(&mut app, &mut world, KeyCode::Char('v'));
+        assert_ne!(
+            world
+                .cables
+                .iter()
+                .find(|c| c.id == cable_id)
+                .unwrap()
+                .is_neatly_routed,
+            was_neat
+        );
         press(&mut app, &mut world, KeyCode::Char('x'));
         press(&mut app, &mut world, KeyCode::Enter);
+        assert!(matches!(app.mode, AppMode::Network { .. }));
+        assert_eq!(app.network.source, Some(world.nodes[0].nics[0].id));
         press(&mut app, &mut world, KeyCode::Enter);
         assert!(app.network.message.contains("två olika portar"));
         assert_eq!(world.cables.len(), initial_cables - 1);
@@ -561,6 +881,8 @@ mod tests {
         press(&mut app, &mut world, KeyCode::Enter);
         assert_eq!(world.cables.len(), initial_cables);
         assert!(app.network.message.contains("ansluten"));
+        press(&mut app, &mut world, KeyCode::Esc);
+        assert!(matches!(app.mode, AppMode::Server { .. }));
         press(&mut app, &mut world, KeyCode::Esc);
         assert!(matches!(app.mode, AppMode::Inspect { .. }));
     }

@@ -4,6 +4,7 @@ mod layout;
 mod network_view;
 mod rack_view;
 mod repair_view;
+mod server_view;
 mod telemetry;
 
 use crate::{
@@ -39,7 +40,7 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
             telemetry::render(frame, areas.telemetry, world, rack_id, selected_node_index);
             frame.render_widget(
                 Paragraph::new(
-                    "[↑/↓] Nod [Space] Ström [N] Portar [B] Underhåll [F5] Spara [F9] Ladda [Esc] [Q]",
+                    "[↑/↓] Nod [Space] Ström [N] Server [B] Underhåll [F5] Spara [F9] Ladda [Esc] [Q]",
                 ),
                 footer,
             );
@@ -48,6 +49,17 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
             cooling_view::render(frame, frame.area(), world, cooling_id);
         }
         AppMode::Network { .. } => network_view::render(frame, frame.area(), world, &app.network),
+        AppMode::Server {
+            rack_id,
+            selected_node_index,
+        } => server_view::render(
+            frame,
+            frame.area(),
+            world,
+            rack_id,
+            selected_node_index,
+            &mut app.server,
+        ),
         AppMode::Repair {
             rack_id,
             selected_node_index,
@@ -99,6 +111,273 @@ mod tests {
     }
 
     #[test]
+    fn server_mouse_controls_edit_selected_port_and_power() {
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let mut world = WorldState::demo();
+        let mut app = AppState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let click = |rect: Rect| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_key(&mut world, key(KeyCode::Char('e')));
+        app.handle_key(&mut world, key(KeyCode::Char('n')));
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("FRAMSIDA"));
+        app.handle_key(&mut world, key(KeyCode::Down));
+        app.handle_mouse(&mut world, click(app.server.hitboxes.lcd.unwrap()));
+        assert_eq!(
+            app.server.input.as_ref().unwrap().port,
+            world.nodes[0].nics[0].id
+        );
+        app.handle_key(
+            &mut world,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        for ch in "invalid".chars() {
+            app.handle_key(&mut world, key(KeyCode::Char(ch)));
+        }
+        app.handle_key(&mut world, key(KeyCode::Enter));
+        assert!(app.server.input.is_some());
+        assert!(app.server.message.contains("Ogiltig"));
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("invalid_"));
+        app.handle_key(
+            &mut world,
+            KeyEvent::new(KeyCode::Char('u'), KeyModifiers::CONTROL),
+        );
+        for ch in "10.0.0.55/24,10".chars() {
+            app.handle_key(&mut world, key(KeyCode::Char(ch)));
+        }
+        app.handle_key(&mut world, key(KeyCode::Enter));
+        assert!(app.server.input.is_none());
+        assert_eq!(
+            world.nodes[0].nics[0].ip_config.as_ref().unwrap().address,
+            "10.0.0.55"
+        );
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        app.handle_mouse(&mut world, click(app.server.hitboxes.lcd.unwrap()));
+        app.handle_key(&mut world, key(KeyCode::Esc));
+        assert!(app.server.input.is_none());
+        assert!(matches!(app.mode, AppMode::Server { .. }));
+        app.handle_mouse(&mut world, click(app.server.hitboxes.power.unwrap()));
+        assert_eq!(world.nodes[0].power_state, crate::sim::PowerState::Off);
+        app.handle_mouse(&mut world, click(app.server.hitboxes.flip.unwrap()));
+        assert_eq!(app.server.side, crate::app::ServerViewSide::Rear);
+        assert!(app.server.hitboxes.ports.is_empty());
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("BAKSIDA"));
+        let expected = crate::app::server_ports(&world, RackId(0), 0);
+        assert_eq!(
+            app.server
+                .hitboxes
+                .ports
+                .iter()
+                .map(|(id, _)| *id)
+                .collect::<Vec<_>>(),
+            expected
+        );
+        let (_, rect) = app.server.hitboxes.ports[2];
+        app.handle_mouse(&mut world, click(rect));
+        assert_eq!(app.server.selected, 2);
+        app.handle_key(&mut world, key(KeyCode::Tab));
+        assert_eq!(app.server.side, crate::app::ServerViewSide::Front);
+        assert!(app.server.hitboxes.ports.is_empty());
+    }
+
+    #[test]
+    fn server_layout_centers_editable_lcd_and_enlarges_rear_sockets() {
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        for (width, height) in [(80, 24), (120, 30)] {
+            let mut world = WorldState::demo();
+            let mut app = AppState::default();
+            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            app.handle_key(&mut world, key(KeyCode::Char('e')));
+            app.handle_key(&mut world, key(KeyCode::Char('n')));
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &world, &mut app))
+                .unwrap();
+            let flip = app.server.hitboxes.flip.unwrap();
+            assert_eq!(flip.y, 0);
+            assert_eq!(flip.right(), width - 1);
+            let lcd = app.server.hitboxes.lcd.unwrap();
+            assert!(lcd.width >= width * 3 / 5 && lcd.height >= 9);
+            let front = screen(&terminal);
+            assert!(front.contains("FRAMSIDA"));
+            assert!(front.contains("[I / klick] REDIGERA IP"));
+            let ip_line: Vec<_> = front
+                .lines()
+                .find(|line| line.contains("IP: "))
+                .unwrap()
+                .chars()
+                .skip(usize::from(lcd.x + 1))
+                .take(usize::from(lcd.width - 2))
+                .collect();
+            let ip_start = ip_line.iter().position(|ch| !ch.is_whitespace()).unwrap();
+            let ip_end = ip_line.iter().rposition(|ch| !ch.is_whitespace()).unwrap() + 1;
+            assert!((ip_start + ip_end).abs_diff(ip_line.len()) <= 1);
+            app.handle_key(&mut world, key(KeyCode::Tab));
+            terminal
+                .draw(|frame| draw(frame, &world, &mut app))
+                .unwrap();
+            let rear = screen(&terminal);
+            assert!(rear.contains("BAKSIDA"));
+            assert!(rear.contains("┌──────────┐"));
+            assert!(rear.contains("██████"));
+            assert_eq!(app.server.hitboxes.flip.unwrap().y, 0);
+            assert!(
+                app.server
+                    .hitboxes
+                    .ports
+                    .iter()
+                    .all(|(_, rect)| rect.width >= 28)
+            );
+            app.handle_key(&mut world, key(KeyCode::Right));
+            app.handle_key(&mut world, key(KeyCode::Right));
+            terminal
+                .draw(|frame| draw(frame, &world, &mut app))
+                .unwrap();
+            assert_eq!(
+                app.server.hitboxes.ports.last().unwrap().0,
+                world.nodes[0].nics[1].id
+            );
+            let rect = app.server.hitboxes.ports[0].1;
+            app.handle_mouse(
+                &mut world,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: rect.x + rect.width / 2,
+                    row: rect.y + 2,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+            assert_ne!(app.server.selected, 2);
+        }
+    }
+
+    #[test]
+    fn front_fills_chassis_and_has_clickable_power_button() {
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        for (width, height) in [(80, 24), (120, 30), (200, 40)] {
+            let mut world = WorldState::demo();
+            let mut app = AppState::default();
+            let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+            app.handle_key(&mut world, key(KeyCode::Char('e')));
+            app.handle_key(&mut world, key(KeyCode::Char('n')));
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &world, &mut app))
+                .unwrap();
+            let lcd = app.server.hitboxes.lcd.unwrap();
+            let power = app.server.hitboxes.power.unwrap();
+            assert_eq!(lcd.y, 4);
+            assert_eq!(lcd.height, height - 10);
+            assert_eq!(power.height, 3);
+            assert!(power.x >= lcd.right());
+            let front = screen(&terminal);
+            assert!(front.contains("◆ MANAGEMENT ◆"));
+            assert!(front.contains("[I / klick] REDIGERA IP"));
+            assert!(front.contains("[ PWR ]"));
+            assert!(front.contains("[●] ON"));
+            let ip = world.nodes[0].bmc.oob_port.ip_config.as_ref().unwrap();
+            let value = format!("IP: {}/{}  VLAN {}", ip.address, ip.cidr, ip.vlan.unwrap());
+            let value_chars: Vec<_> = value.chars().collect();
+            let line: Vec<_> = front
+                .lines()
+                .find(|line| line.contains(&value))
+                .unwrap()
+                .chars()
+                .collect();
+            let start = line
+                .windows(value_chars.len())
+                .position(|chars| chars == value_chars)
+                .unwrap();
+            let value_center = start * 2 + value_chars.len();
+            let lcd_center = usize::from(lcd.x * 2 + lcd.width);
+            assert!(value_center.abs_diff(lcd_center) <= 1);
+
+            app.handle_mouse(
+                &mut world,
+                MouseEvent {
+                    kind: MouseEventKind::Down(MouseButton::Left),
+                    column: power.x + power.width / 2,
+                    row: power.y + 1,
+                    modifiers: KeyModifiers::NONE,
+                },
+            );
+            assert_eq!(world.nodes[0].power_state, crate::sim::PowerState::Off);
+            terminal
+                .draw(|frame| draw(frame, &world, &mut app))
+                .unwrap();
+            assert!(screen(&terminal).contains("[●] OFF"));
+            app.handle_key(&mut world, key(KeyCode::Char('i')));
+            for _ in 0..100 {
+                app.handle_key(&mut world, key(KeyCode::Char('1')));
+            }
+            terminal
+                .draw(|frame| draw(frame, &world, &mut app))
+                .unwrap();
+            assert!(screen(&terminal).contains('_'));
+        }
+        for (width, height) in [(1, 1), (20, 8), (40, 14)] {
+            let world = WorldState::demo();
+            let mut app = AppState {
+                mode: AppMode::Server {
+                    rack_id: RackId(0),
+                    selected_node_index: 0,
+                },
+                ..AppState::default()
+            };
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &world, &mut app))
+                .unwrap();
+        }
+    }
+
+    #[test]
+    fn server_view_handles_small_terminals_and_keyboard_target_selection() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut world = WorldState::demo();
+        let mut app = AppState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(&mut world, key(KeyCode::Char('e')));
+        app.handle_key(&mut world, key(KeyCode::Char('n')));
+        app.handle_key(&mut world, key(KeyCode::Tab));
+        for (width, height) in [(1, 1), (20, 8), (40, 24), (80, 24)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &world, &mut app))
+                .unwrap();
+        }
+        app.handle_key(&mut world, key(KeyCode::Right));
+        app.handle_key(&mut world, key(KeyCode::Char('p')));
+        assert!(matches!(app.mode, AppMode::Network { .. }));
+        assert_eq!(app.network.ping_source, Some(world.nodes[0].nics[0].id));
+        app.handle_key(&mut world, key(KeyCode::Esc));
+        assert!(matches!(app.mode, AppMode::Server { .. }));
+        assert_eq!(app.server.side, crate::app::ServerViewSide::Rear);
+    }
+
+    #[test]
     fn network_view_shows_fault_and_cleaning_result() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut world = WorldState::demo();
@@ -106,6 +385,9 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         app.handle_key(&mut world, key(KeyCode::Char('e')));
         app.handle_key(&mut world, key(KeyCode::Char('n')));
+        app.handle_key(&mut world, key(KeyCode::Tab));
+        app.handle_key(&mut world, key(KeyCode::Right));
+        app.handle_key(&mut world, key(KeyCode::Char('l')));
         let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
         terminal
             .draw(|frame| draw(frame, &world, &mut app))
@@ -184,6 +466,9 @@ mod tests {
         let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
         app.handle_key(&mut world, key(KeyCode::Char('e')));
         app.handle_key(&mut world, key(KeyCode::Char('n')));
+        app.handle_key(&mut world, key(KeyCode::Tab));
+        app.handle_key(&mut world, key(KeyCode::Right));
+        app.handle_key(&mut world, key(KeyCode::Char('l')));
         app.handle_key(&mut world, key(KeyCode::Down));
         app.handle_key(&mut world, key(KeyCode::Char('i')));
         app.handle_key(

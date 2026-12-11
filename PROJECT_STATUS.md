@@ -7,7 +7,7 @@ Projektet använder `ratatui` för gränssnittet och `crossterm` för terminalha
 
 Den nuvarande versionen har ett navigerbart datacentergolv, rack-, nätverks-,
 underhålls- och kylpaneler samt förenklad simulering av serverlast, ström och
-temperatur. MVP-faserna 1–5 är implementerade inom de förenklingar som anges
+temperatur. MVP-faserna 1–6 är implementerade inom de förenklingar som anges
 nedan; övriga delar av den större arkitekturen återstår.
 
 ## Teknisk setup
@@ -18,8 +18,6 @@ nedan; övriga delar av den större arkitekturen återstår.
 - Serialisering: `serde`
 - Spelfiler: `serde_json`, `directories`
 - Felhantering: `anyhow`, `thiserror`
-- Förberedda beroenden:
-  - `slotmap`
 
 Manifestet finns i `Cargo.toml` och låsta beroendeversioner i `Cargo.lock`.
 
@@ -51,6 +49,7 @@ dwarf-rack/
         ├── network_view.rs
         ├── rack_view.rs
         ├── repair_view.rs
+        ├── server_view.rs
         └── telemetry.rs
 ```
 
@@ -65,6 +64,7 @@ dwarf-rack/
 - Ratatui-terminal
 - Händelsepollning
 - Tangentbordsstyrning
+- Musfångst och vänsterklick för servervyn
 - Återställning av terminalen när programmet avslutas
 
 ### UI-state
@@ -112,6 +112,8 @@ Simuleringsobjekten kan serialiseras med Serde.
 - Nodmarkering
 - CPU-last, temperatur, effekt och PSU-status
 - Port- och kabelpanel med länkstatus, transceivers och fysiska fel
+- Servervy med inramad IP-display, diskfack och klickbar strömknapp med status samt PSU:er och fläktar
+- Serverportar med större uttag, kabeltyp, motpart och färgkodad länkstatus
 - Underhållspanel med ESD-status, reservdelar och komponentplatser
 - BMC/SEL-händelselogg för vald server
 
@@ -176,7 +178,7 @@ av spelvärlden sparas tillsammans.
   som läsbar JSON i den OS-specifika lokala datamappen via `ProjectDirs`.
   Sökvägen visas efter sparning. Det finns en sparplats.
 - `F9` visar en varning; tryck `F9` igen för att ersätta det aktuella spelet.
-  Annan tangent avbryter. Laddning återgår till golvläget.
+  Annan tangent eller vänsterklick avbryter. Laddning återgår till golvläget.
 - Sparning skriver först en separat temporär fil och ersätter sedan sparfilen.
   Fel vid I/O eller ogiltiga data visas i terminalen; misslyckad laddning ändrar
   inte den aktuella spelvärlden.
@@ -259,7 +261,17 @@ C:\Users\Erik\.cargo\bin\cargo.exe run
 - Golvläge: `WASD` eller piltangenterna flyttar; `E` inspekterar racket eller kylenheten framför spelaren.
 - Rackläge: `↑` / `↓` eller `k` / `j` väljer nod; `Space` slår på/av vald nod.
 - Rackläge: `Page Up` / `Page Down` bläddrar bland U-platser; `Home` / `End` går till toppen / botten.
-- Rackläge: `N` öppnar portpanelen för den valda servern.
+- Rackläge: `N` öppnar den valda serverns framsida.
+- Servervy: `Tab` eller klick på vändknappen växlar mellan fram- och baksida.
+  Vändknappen finns längst upp till höger. `Esc` återgår till racket.
+- Serverns framsida: `↑` / `↓` väljer port för LCD:n; `I` eller klick på LCD:n
+  redigerar IP som `IP/CIDR,VLAN[,GATEWAY]`. `Ctrl+U` tömmer, `Enter` sparar
+  och `Esc` avbryter. `Space` eller klick på `[ PWR ]` växlar serverns ström.
+- Serverns baksida: `←` / `→` eller klick väljer serverport. `X`, `C`, `G`,
+  `V` och `A` utför samma portåtgärder som i portpanelen. `Enter` öppnar
+  portpanelen för kabelmål, `P` för pingmål och `L` öppnar hela portlistan.
+  `Esc` i portpanelen återgår till serverns baksida. På smala skärmar visas
+  ett urval av portarna; markeringen kan flyttas till övriga med piltangenterna.
 - Rackläge: `B` öppnar underhåll för vald server och rack. I underhållsläget
   väljer `↑` / `↓` komponent eller tom U-plats, `Enter` byter/installerar och
   `W` växlar ESD-armband. `Esc` återgår till racket.
@@ -282,7 +294,7 @@ C:\Users\Erik\.cargo\bin\cargo.exe run
 
 ## Verifiering
 
-Följande kommandon har körts utan kompileringsfel:
+Följande kommandon har körts utan fel eller varningar:
 
 ```powershell
 cargo fmt --check
@@ -292,7 +304,8 @@ cargo check
 
 Automatiserade tester täcker bland annat förflyttning, U-montering, last,
 temperaturskydd, matningsredundans, POST, kylbalans, filter, PUE,
-serialisering, VLAN, ECMP, OOB, IP-inmatning, underhåll, save/load och rendering.
+serialisering, VLAN, ECMP, OOB, IP-inmatning, servervyns muskontroller och
+kabelgrafik, underhåll, save/load och rendering.
 
 ## Inte implementerat ännu
 
