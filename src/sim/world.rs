@@ -63,6 +63,20 @@ pub enum MountError {
     AlreadyMounted,
 }
 
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PlaceRackError {
+    #[error("rutan framför spelaren ligger utanför kartan")]
+    OutsideMap,
+    #[error("rack kan bara placeras på en tom rackyta")]
+    NotRackPad,
+    #[error("rackytan behöver fyra sammanhängande vågräta golvrutor")]
+    InsufficientFloor,
+    #[error("inga rack kvar i lager")]
+    NoRack,
+    #[error("inga fler rack-ID:n är tillgängliga")]
+    NoRackId,
+}
+
 impl Rack {
     fn new(id: RackId, label: String, total_u: u8) -> Self {
         Self {
@@ -217,7 +231,7 @@ pub struct ServerNode {
 }
 
 impl ServerNode {
-    fn demo(id: usize, role: ServerRole, state: PowerState, temp: f32) -> Self {
+    pub(super) fn demo(id: usize, role: ServerRole, state: PowerState, temp: f32) -> Self {
         Self {
             id: NodeId(id),
             hostname: format!("NODE-{:02}", id + 1),
@@ -319,6 +333,13 @@ impl WorldState {
             (17, 1, Tile::CracUnit(CoolingId(1))),
         ] {
             tiles[y * width + x] = tile;
+        }
+        for y in [2, 6, 10] {
+            for start_x in [2, 8, 14] {
+                for x in start_x..start_x + 4 {
+                    tiles[y * width + x] = Tile::RackPad;
+                }
+            }
         }
         let mut racks: Vec<_> = (0..3)
             .map(|id| Rack::new(RackId(id), format!("RACK-{:02}", id + 1), 42))
@@ -1112,11 +1133,40 @@ impl WorldState {
     pub fn try_move_player(&mut self, direction: Direction) {
         self.player.facing = direction;
         if let Some((x, y)) = direction.adjacent(self.player.x, self.player.y) {
-            if self.floor.tile(x, y) == Some(Tile::Floor) {
+            if matches!(self.floor.tile(x, y), Some(Tile::Floor | Tile::RackPad)) {
                 self.player.x = x;
                 self.player.y = y;
             }
         }
+    }
+
+    pub fn place_rack_in_front_of_player(&mut self) -> Result<RackId, PlaceRackError> {
+        let (x, y) = self
+            .player
+            .facing
+            .adjacent(self.player.x, self.player.y)
+            .ok_or(PlaceRackError::OutsideMap)?;
+        let tile = self.floor.tile(x, y).ok_or(PlaceRackError::OutsideMap)?;
+        if tile != Tile::RackPad {
+            return Err(PlaceRackError::NotRackPad);
+        }
+        if !self.floor.has_four_horizontal_neighbors(x, y) {
+            return Err(PlaceRackError::InsufficientFloor);
+        }
+        if self.player_gear.racks_in_inventory == 0 {
+            return Err(PlaceRackError::NoRack);
+        }
+        let next = match self.racks.iter().map(|rack| rack.id.0).max() {
+            Some(id) => id.checked_add(1).ok_or(PlaceRackError::NoRackId)?,
+            None => 0,
+        };
+        let number = next.checked_add(1).ok_or(PlaceRackError::NoRackId)?;
+        let id = RackId(next);
+        self.racks
+            .push(Rack::new(id, format!("RACK-{number:02}"), 42));
+        self.floor.tiles[y * self.floor.width + x] = Tile::Rack(id);
+        self.player_gear.racks_in_inventory -= 1;
+        Ok(id)
     }
 
     pub fn interactable_in_front(&self) -> Option<RackId> {
@@ -1139,6 +1189,132 @@ impl WorldState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn demo_rack_pads_form_groups_with_requested_spacing() {
+        let world = WorldState::demo();
+        for y in 1..world.floor.height - 1 {
+            for x in 1..world.floor.width - 1 {
+                let expected = [2, 6, 10].contains(&y)
+                    && ((2..=5).contains(&x) || (8..=11).contains(&x) || (14..=17).contains(&x));
+                assert_eq!(
+                    world.floor.tile(x, y) == Some(Tile::RackPad),
+                    expected,
+                    "unexpected tile at ({x}, {y})"
+                );
+                if expected {
+                    assert!(world.floor.has_four_horizontal_neighbors(x, y));
+                }
+            }
+        }
+        assert_eq!(world.floor.tile(5, 3), Some(Tile::Rack(RackId(0))));
+        assert_eq!(world.floor.tile(10, 3), Some(Tile::Rack(RackId(1))));
+        assert_eq!(world.floor.tile(15, 3), Some(Tile::Rack(RackId(2))));
+        assert_eq!(world.floor.tile(2, 1), Some(Tile::CracUnit(CoolingId(0))));
+        assert_eq!(world.floor.tile(17, 1), Some(Tile::CracUnit(CoolingId(1))));
+    }
+
+    #[test]
+    fn rack_placement_creates_inspectable_empty_rack_and_consumes_one() {
+        let mut world = WorldState::demo();
+        world.player.x = 4;
+        world.player.y = 5;
+        world.player.facing = Direction::South;
+        let id = world.place_rack_in_front_of_player().unwrap();
+        assert_eq!(id, RackId(3));
+        assert_eq!(world.floor.tile(4, 6), Some(Tile::Rack(id)));
+        assert_eq!(world.interactable_in_front(), Some(id));
+        assert_eq!(world.player_gear.racks_in_inventory, 2);
+        let rack = world.racks.iter().find(|r| r.id == id).unwrap();
+        assert_eq!(rack.label, "RACK-04");
+        assert_eq!(rack.slots.len(), 42);
+        assert!(
+            rack.slots
+                .iter()
+                .all(|slot| matches!(slot, RackSlot::Empty))
+        );
+        assert!(rack.pdu_a.active && rack.pdu_b.active);
+        world.try_move_player(Direction::South);
+        assert_eq!((world.player.x, world.player.y), (4, 5));
+        world.tick();
+        assert!(world.racks.iter().any(|r| r.id == id));
+        assert!(
+            world
+                .repair_options(id, 0)
+                .iter()
+                .any(|action| matches!(action, super::super::RepairAction::BlankingPanel(_)))
+        );
+    }
+
+    #[test]
+    fn rack_placement_rejects_invalid_targets_without_mutation() {
+        let mut world = WorldState::demo();
+        for (x, y, facing, expected) in [
+            (0, 0, Direction::West, PlaceRackError::OutsideMap),
+            (4, 4, Direction::South, PlaceRackError::NotRackPad),
+            (4, 3, Direction::East, PlaceRackError::NotRackPad),
+            (1, 1, Direction::East, PlaceRackError::NotRackPad),
+        ] {
+            world.player.x = x;
+            world.player.y = y;
+            world.player.facing = facing;
+            let before = serde_json::to_value(&world).unwrap();
+            assert_eq!(world.place_rack_in_front_of_player(), Err(expected));
+            assert_eq!(serde_json::to_value(&world).unwrap(), before);
+        }
+        world.player.x = 4;
+        world.player.y = 5;
+        world.player.facing = Direction::South;
+        for x in [2, 6] {
+            world.floor.tiles[6 * world.floor.width + x] = Tile::Wall;
+        }
+        let before = serde_json::to_value(&world).unwrap();
+        assert_eq!(
+            world.place_rack_in_front_of_player(),
+            Err(PlaceRackError::InsufficientFloor)
+        );
+        assert_eq!(serde_json::to_value(&world).unwrap(), before);
+        world.floor.tiles[6 * world.floor.width + 2] = Tile::Floor;
+        world.player_gear.racks_in_inventory = 0;
+        let before = serde_json::to_value(&world).unwrap();
+        assert_eq!(
+            world.place_rack_in_front_of_player(),
+            Err(PlaceRackError::NoRack)
+        );
+        assert_eq!(serde_json::to_value(&world).unwrap(), before);
+    }
+
+    #[test]
+    fn pad_is_walkable_and_neighbor_count_stops_at_obstacles_and_edges() {
+        let map = FloorMap {
+            width: 7,
+            height: 1,
+            tiles: vec![
+                Tile::Wall,
+                Tile::Floor,
+                Tile::Floor,
+                Tile::RackPad,
+                Tile::Floor,
+                Tile::Floor,
+                Tile::Wall,
+            ],
+        };
+        assert!(map.has_four_horizontal_neighbors(3, 0));
+        assert!(map.has_four_horizontal_neighbors(1, 0));
+        assert!(!map.has_four_horizontal_neighbors(0, 0));
+        let mut blocked = map.clone();
+        blocked.tiles[5] = Tile::CracUnit(CoolingId(0));
+        assert!(!blocked.has_four_horizontal_neighbors(3, 0));
+        assert!(!map.has_four_horizontal_neighbors(usize::MAX, 0));
+        let mut world = WorldState::demo();
+        world.player.x = 4;
+        world.player.y = 5;
+        world.try_move_player(Direction::South);
+        assert_eq!(
+            world.floor.tile(world.player.x, world.player.y),
+            Some(Tile::RackPad)
+        );
+    }
 
     fn nic(id: usize) -> PortId {
         PortId {

@@ -3,9 +3,42 @@ use thiserror::Error;
 
 use super::{
     CableType, PortId, RackId, RackSlot, WorldState,
-    network::Transceiver,
-    world::{FanModule, PowerState, RamModule, StorageDrive},
+    network::{NetworkSwitch, SwitchTier, Transceiver},
+    world::{FanModule, PowerState, RamModule, ServerNode, ServerRole, StorageDrive, SwitchId},
 };
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ItemCategory {
+    ToolsAndSafety,
+    RackHardware,
+    ServerComponents,
+    OpticsAndCables,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InventoryItemKind {
+    EsdWristStrap,
+    OpticalPowerMeter,
+    OneClickCleaner,
+    LooseSwitch,
+    LooseServer,
+    RackCabinet,
+    Ram,
+    Drive,
+    Fan,
+    BlankingPanel,
+    Transceiver,
+    Cable(CableType),
+}
+
+#[derive(Debug, Clone)]
+pub struct InventoryEntry {
+    pub category: ItemCategory,
+    pub kind: InventoryItemKind,
+    pub name: String,
+    pub details: String,
+    pub count: u64,
+}
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
 pub enum SparePart {
@@ -26,6 +59,12 @@ pub struct PlayerGear {
     pub one_click_cleaners: u32,
     pub optical_power_meter: bool,
     pub spare_parts: Vec<SparePart>,
+    #[serde(default)]
+    pub loose_switches: Vec<NetworkSwitch>,
+    #[serde(default)]
+    pub loose_servers: Vec<ServerNode>,
+    #[serde(default)]
+    pub racks_in_inventory: u32,
 }
 
 impl PlayerGear {
@@ -64,11 +103,34 @@ impl PlayerGear {
             tx_power_dbm: -1.5,
             speed_gbps: 25,
         }));
+        for _ in 0..2 {
+            spare_parts.push(SparePart::Ram(RamModule { capacity_gb: 32 }));
+        }
+        for _ in 0..3 {
+            spare_parts.push(SparePart::Transceiver(Transceiver {
+                model: "25G-SR".into(),
+                media_support: super::network::FiberMode::MultiMode,
+                wavelength_nm: 850,
+                tx_power_dbm: -1.5,
+                speed_gbps: 25,
+            }));
+        }
+        let mut server = ServerNode::demo(4, ServerRole::Compute, PowerState::Off, 22.0);
+        server.hostname = "NODE-05-APP".into();
+        server.u_height = 1;
         Self {
             esd_wrist_strap_equipped: false,
             one_click_cleaners: 5,
             optical_power_meter: true,
             spare_parts,
+            loose_switches: vec![NetworkSwitch::demo(
+                SwitchId(6),
+                SwitchTier::LeafToR,
+                "LEAF-SW-04".into(),
+                4,
+            )],
+            loose_servers: vec![server],
+            racks_in_inventory: 3,
         }
     }
 
@@ -77,6 +139,228 @@ impl PlayerGear {
             .iter()
             .filter(|part| predicate(part))
             .count()
+    }
+
+    pub fn toggle_esd(&mut self) {
+        self.esd_wrist_strap_equipped = !self.esd_wrist_strap_equipped;
+    }
+
+    pub fn count_blanking_panels(&self) -> usize {
+        self.count(|part| matches!(part, SparePart::BlankingPanel))
+    }
+
+    pub fn count_cables(&self, cable_type: CableType) -> usize {
+        self.count(
+            |part| matches!(part, SparePart::Cable { cable_type: kind, .. } if *kind == cable_type),
+        )
+    }
+
+    pub fn count_transceivers(&self, model: &str) -> usize {
+        self.count(|part| matches!(part, SparePart::Transceiver(optic) if optic.model == model))
+    }
+
+    pub fn grouped_items(&self) -> Vec<(ItemCategory, Vec<InventoryEntry>)> {
+        use ItemCategory::*;
+        let mut groups = vec![
+            (ToolsAndSafety, Vec::new()),
+            (RackHardware, Vec::new()),
+            (ServerComponents, Vec::new()),
+            (OpticsAndCables, Vec::new()),
+        ];
+        let mut add = |category, kind, name: String, details: String, count| {
+            let entries = &mut groups
+                .iter_mut()
+                .find(|(kind, _)| *kind == category)
+                .expect("known category")
+                .1;
+            if let Some(entry) = entries.iter_mut().find(|entry: &&mut InventoryEntry| {
+                entry.kind == kind && entry.name == name && entry.details == details
+            }) {
+                entry.count += count;
+            } else {
+                entries.push(InventoryEntry {
+                    category,
+                    kind,
+                    name,
+                    details,
+                    count,
+                });
+            }
+        };
+        add(
+            ToolsAndSafety,
+            InventoryItemKind::EsdWristStrap,
+            "[TOOL] ESD-armband".into(),
+            format!(
+                "Skyddar vid arbete med komponenter.\nStatus: {}",
+                if self.esd_wrist_strap_equipped {
+                    "PÅ"
+                } else {
+                    "AV"
+                }
+            ),
+            1,
+        );
+        if self.optical_power_meter {
+            add(
+                ToolsAndSafety,
+                InventoryItemKind::OpticalPowerMeter,
+                "[TOOL] Optisk effektmätare".into(),
+                "Mäter optisk effekt och dämpning.".into(),
+                1,
+            );
+        }
+        add(
+            ToolsAndSafety,
+            InventoryItemKind::OneClickCleaner,
+            "[TOOL] One-Click Cleaner".into(),
+            "Engångsrengörare för fiberkontakter.".into(),
+            u64::from(self.one_click_cleaners),
+        );
+        for switch in &self.loose_switches {
+            let mut ports = Vec::new();
+            for form in [
+                super::PortFormFactor::Rj45,
+                super::PortFormFactor::Sfp28,
+                super::PortFormFactor::Qsfp28,
+                super::PortFormFactor::QsfpDd,
+            ] {
+                let count = switch
+                    .ports
+                    .iter()
+                    .filter(|port| port.form_factor == form)
+                    .count();
+                if count > 0 {
+                    ports.push(format!("{count}× {form}"));
+                }
+            }
+            add(
+                RackHardware,
+                InventoryItemKind::LooseSwitch,
+                format!("[1U SW] {}", switch.hostname),
+                format!(
+                    "Modell: ej angiven\nRoll: {:?}\nPortar: {}\nEffekt: {:.0} W\nHöjd: 1U",
+                    switch.tier,
+                    ports.join(", "),
+                    switch.power_draw_watts
+                ),
+                1,
+            );
+        }
+        for node in &self.loose_servers {
+            let ram: u32 = node
+                .dimm_slots
+                .iter()
+                .flatten()
+                .map(|ram| ram.capacity_gb)
+                .sum();
+            let storage: u32 = node
+                .storage_bays
+                .iter()
+                .flatten()
+                .map(|drive| drive.capacity_gb)
+                .sum();
+            add(
+                RackHardware,
+                InventoryItemKind::LooseServer,
+                format!("[{}U SRV] {}", node.u_height, node.hostname),
+                format!(
+                    "Roll: {}\nHöjd: {}U\nCPU: modell ej angiven\nRAM: {ram} GB\nDisk: {storage} GB",
+                    node.role, node.u_height
+                ),
+                1,
+            );
+        }
+        add(
+            RackHardware,
+            InventoryItemKind::RackCabinet,
+            "[42U] Rackskåp".into(),
+            "Tomt 42U-rack med dubbla PDU:er.\nPlaceras på rackyta med [P] i golvläget.".into(),
+            u64::from(self.racks_in_inventory),
+        );
+        for part in &self.spare_parts {
+            let (category, kind, name, details) = match part {
+                SparePart::Ram(ram) => (
+                    ServerComponents,
+                    InventoryItemKind::Ram,
+                    format!("[RAM] {} GB", ram.capacity_gb),
+                    "RAM-modul för server.\nKräver avstängd server och ESD-armband.".into(),
+                ),
+                SparePart::Drive(drive) => (
+                    ServerComponents,
+                    InventoryItemKind::Drive,
+                    format!("[DISK] {} GB", drive.capacity_gb),
+                    format!("Modell: ej angiven\nHälsa: {}%", drive.health_percent),
+                ),
+                SparePart::Fan(fan) => (
+                    ServerComponents,
+                    InventoryItemKind::Fan,
+                    "[FAN] Fläktmodul".into(),
+                    format!(
+                        "Hälsa: {:.0}%\nVarvtal: {} RPM",
+                        fan.health * 100.0,
+                        fan.rpm
+                    ),
+                ),
+                SparePart::BlankingPanel => (
+                    RackHardware,
+                    InventoryItemKind::BlankingPanel,
+                    "[1U] Blanking panel".into(),
+                    format!(
+                        "Täcker en tom U-plats och förbättrar luftflödet.\nTotalt: {}",
+                        self.count_blanking_panels()
+                    ),
+                ),
+                SparePart::Transceiver(optic) => (
+                    OpticsAndCables,
+                    InventoryItemKind::Transceiver,
+                    format!("[OPT] {}", optic.model),
+                    format!(
+                        "Media: {:?}\nVåglängd: {} nm\nHastighet: {} Gb/s\nSändare: {} dBm\nKompatibilitet: SFP28\nTotalt av modellen: {}",
+                        optic.media_support,
+                        optic.wavelength_nm,
+                        optic.speed_gbps,
+                        optic.tx_power_dbm,
+                        self.count_transceivers(&optic.model)
+                    ),
+                ),
+                SparePart::Cable {
+                    cable_type,
+                    contamination,
+                } => (
+                    OpticsAndCables,
+                    InventoryItemKind::Cable(*cable_type),
+                    format!("[CBL] {cable_type}"),
+                    format!(
+                        "Kontakt: {:?}\nMaxlängd: {} m\nPortar: {}\n{}\nSmuts: {:.1}%\nTotalt av typen: {}",
+                        cable_type.connector(),
+                        cable_type.max_length(),
+                        [
+                            super::PortFormFactor::Rj45,
+                            super::PortFormFactor::Sfp28,
+                            super::PortFormFactor::Qsfp28,
+                            super::PortFormFactor::QsfpDd
+                        ]
+                        .iter()
+                        .filter(|form| cable_type.connector().fits(**form))
+                        .map(ToString::to_string)
+                        .collect::<Vec<_>>()
+                        .join(", "),
+                        if *cable_type == CableType::DacTwinax {
+                            "Endast samma rack"
+                        } else if cable_type.is_fiber() {
+                            "Kräver matchande optik"
+                        } else {
+                            "Koppar"
+                        },
+                        contamination * 100.0,
+                        self.count_cables(*cable_type)
+                    ),
+                ),
+            };
+            add(category, kind, name, details, 1);
+        }
+        groups
     }
 }
 
@@ -125,6 +409,57 @@ impl WorldState {
 mod tests {
     use super::*;
     use crate::sim::{CableError, LinkState, PortKind, world::NodeId};
+
+    #[test]
+    fn inventory_groups_live_spares_and_keeps_distinct_cables() {
+        let mut world = WorldState::demo();
+        let gear = &mut world.player_gear;
+        assert_eq!(gear.count_blanking_panels(), 4);
+        assert_eq!(gear.count_transceivers("25G-SR"), 4);
+        let groups = gear.grouped_items();
+        assert_eq!(groups[1].0, ItemCategory::RackHardware);
+        assert!(
+            groups[1]
+                .1
+                .iter()
+                .any(|entry| entry.name.contains("NODE-05-APP"))
+        );
+        assert!(
+            groups[1]
+                .1
+                .iter()
+                .any(|entry| entry.name.contains("LEAF-SW-04"))
+        );
+        assert!(
+            groups[2]
+                .1
+                .iter()
+                .any(|entry| entry.name.contains("32 GB") && entry.count == 2)
+        );
+        gear.spare_parts.push(SparePart::Cable {
+            cable_type: CableType::MmfOm4,
+            contamination: 0.5,
+        });
+        assert_eq!(gear.count_cables(CableType::MmfOm4), 2);
+        let optics = &gear.grouped_items()[3].1;
+        assert_eq!(
+            optics
+                .iter()
+                .filter(|entry| entry.name.contains("MMF OM4"))
+                .count(),
+            2
+        );
+        world
+            .repair(RackId(0), 0, RepairAction::BlankingPanel(1))
+            .unwrap();
+        assert_eq!(world.player_gear.count_blanking_panels(), 3);
+        assert!(
+            world.player_gear.grouped_items()[1]
+                .1
+                .iter()
+                .any(|entry| entry.name.contains("Blanking") && entry.count == 3)
+        );
+    }
 
     fn nic(id: usize) -> PortId {
         PortId {
@@ -280,6 +615,10 @@ mod tests {
             world.port(a).unwrap().link_state,
             LinkState::Up { speed_gbps: 25 }
         );
+        world
+            .player_gear
+            .spare_parts
+            .retain(|part| !matches!(part, SparePart::Transceiver(_)));
         assert_eq!(world.replace_transceiver(a), Err(RepairError::NoSpare));
         world.disconnect_port(a).unwrap();
         world.player_gear.spare_parts.retain(|part| {

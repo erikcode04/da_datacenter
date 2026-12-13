@@ -5,10 +5,11 @@ use ratatui::layout::Rect;
 use std::time::Instant;
 
 use crate::sim::{
-    CableType, CoolingId, Direction, IpConfig, PortId, RackId, RepairAction, WorldState,
+    CableType, CoolingId, Direction, InventoryEntry, InventoryItemKind, IpConfig, PortId, RackId,
+    RepairAction, WorldState,
 };
 
-#[derive(Debug, Default)]
+#[derive(Debug, Default, Clone, Copy)]
 pub enum AppMode {
     #[default]
     Default,
@@ -31,6 +32,7 @@ pub enum AppMode {
         rack_id: RackId,
         selected_node_index: usize,
     },
+    Inventory,
 }
 
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
@@ -100,6 +102,12 @@ pub struct AppState {
     pub repair_confirm: Option<RepairAction>,
     pub notice: Option<String>,
     pub confirm_load: bool,
+    pub inventory_previous: Option<AppMode>,
+    pub inventory_category: usize,
+    pub inventory_selected: usize,
+    pub inventory_scroll: usize,
+    pub inventory_hitboxes: Vec<(usize, Rect)>,
+    pub inventory_choice: Option<InventoryEntry>,
 }
 
 #[derive(Debug, Default)]
@@ -263,6 +271,17 @@ impl AppState {
                         self.mode = AppMode::InspectCooling { cooling_id };
                     }
                 }
+                KeyCode::Char('i' | 'I') => {
+                    self.inventory_previous = Some(AppMode::Default);
+                    self.inventory_selected = 0;
+                    self.mode = AppMode::Inventory;
+                }
+                KeyCode::Char('p' | 'P') => {
+                    self.notice = Some(match world.place_rack_in_front_of_player() {
+                        Ok(id) => format!("Rack R{:02} placerat.", id.0 + 1),
+                        Err(error) => format!("Kunde inte placera rack: {error}"),
+                    });
+                }
                 _ => {}
             },
             AppMode::Inspect {
@@ -328,6 +347,14 @@ impl AppState {
                         } else {
                             self.notice = Some("Ingen server är vald.".into());
                         }
+                    }
+                    KeyCode::Char('i' | 'I') => {
+                        self.inventory_previous = Some(AppMode::Inspect {
+                            rack_id: *rack_id,
+                            selected_node_index: *selected_node_index,
+                        });
+                        self.inventory_selected = 0;
+                        self.mode = AppMode::Inventory;
                     }
                     KeyCode::Char('b' | 'B') => {
                         self.repair_selected = 0;
@@ -589,8 +616,7 @@ impl AppState {
                         self.repair_confirm = None;
                     }
                     KeyCode::Char('w' | 'W') => {
-                        world.player_gear.esd_wrist_strap_equipped =
-                            !world.player_gear.esd_wrist_strap_equipped;
+                        world.player_gear.toggle_esd();
                         self.repair_confirm = None;
                         self.repair_message = format!(
                             "ESD-armband: {}",
@@ -625,6 +651,60 @@ impl AppState {
                                     world.repair_options(*rack_id, *selected_node_index).len();
                                 self.repair_selected =
                                     self.repair_selected.min(count.saturating_sub(1));
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            AppMode::Inventory => {
+                let groups = world.player_gear.grouped_items();
+                let entries: Vec<_> = groups
+                    .iter()
+                    .enumerate()
+                    .filter(|(index, _)| {
+                        self.inventory_category == 0 || self.inventory_category == index + 1
+                    })
+                    .flat_map(|(_, (_, entries))| entries.iter())
+                    .collect();
+                match key.code {
+                    KeyCode::Esc | KeyCode::Char('i' | 'I') => {
+                        if let Some(previous) = self.inventory_previous.take() {
+                            self.mode = previous;
+                        } else {
+                            self.notice = Some("Föregående vy saknas.".into());
+                        }
+                    }
+                    KeyCode::Right | KeyCode::Tab => {
+                        self.inventory_category = (self.inventory_category + 1) % 5;
+                        self.inventory_selected = 0;
+                    }
+                    KeyCode::Left => {
+                        self.inventory_category = (self.inventory_category + 4) % 5;
+                        self.inventory_selected = 0;
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if !entries.is_empty() => {
+                        self.inventory_selected = (self.inventory_selected + 1) % entries.len();
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if !entries.is_empty() => {
+                        self.inventory_selected = self
+                            .inventory_selected
+                            .checked_sub(1)
+                            .unwrap_or(entries.len() - 1);
+                    }
+                    KeyCode::Char('w' | 'W') => world.player_gear.toggle_esd(),
+                    KeyCode::Enter => {
+                        if let Some(entry) = entries.get(self.inventory_selected) {
+                            if entry.kind == InventoryItemKind::EsdWristStrap {
+                                world.player_gear.toggle_esd();
+                            } else if entry.count > 0 {
+                                self.inventory_choice = Some((*entry).clone());
+                                self.notice = Some(
+                                    "Markerad för framtida montering; montering stöds inte ännu."
+                                        .into(),
+                                );
+                            } else {
+                                self.notice = Some("Föremålet är slut.".into());
                             }
                         }
                     }
@@ -714,6 +794,22 @@ impl AppState {
     }
 
     pub fn handle_mouse(&mut self, world: &mut WorldState, event: MouseEvent) {
+        if matches!(self.mode, AppMode::Inventory) {
+            if matches!(
+                event.kind,
+                MouseEventKind::Moved | MouseEventKind::Down(MouseButton::Left)
+            ) {
+                if let Some((index, _)) = self.inventory_hitboxes.iter().find(|(_, rect)| {
+                    event.column >= rect.x
+                        && event.column < rect.right()
+                        && event.row >= rect.y
+                        && event.row < rect.bottom()
+                }) {
+                    self.inventory_selected = *index;
+                }
+            }
+            return;
+        }
         if event.kind != MouseEventKind::Down(MouseButton::Left) {
             return;
         }

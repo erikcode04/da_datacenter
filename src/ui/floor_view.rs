@@ -31,6 +31,9 @@ const WARNING: Color = Color::Rgb(239, 191, 81);
 const ERROR: Color = Color::Rgb(235, 97, 88);
 const CYAN: Color = Color::Rgb(105, 220, 218);
 const LIGHT_BLUE: Color = Color::Rgb(180, 215, 235);
+const RACK_PAD_TILE_8X8: [&str; 8] = [
+    "d......d", ".oooooo.", ".ollllo.", ".olddlo.", ".ol..lo.", ".olddlo.", ".oooooo.", "dooooood",
+];
 
 pub fn render(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut CameraState) {
     let [header, main, footer] = Layout::default()
@@ -56,7 +59,9 @@ pub fn render(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
     render_map(frame, map, world, camera);
     render_overview(frame, overview, world);
     frame.render_widget(
-        Paragraph::new("[WASD/Pilar] Gå [E] Inspektera [F5] Spara [F9] Ladda [Q] Avsluta"),
+        Paragraph::new(
+            "[WASD/Pilar] Gå [E] Inspektera [P] Placera rack [I] Inventory [F5/F9] Spara/ladda [Q] Avsluta",
+        ),
         footer,
     );
 }
@@ -136,6 +141,11 @@ fn render_map(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
     let padding_x = width.saturating_sub(map_width) / 2;
     let padding_y = height.saturating_sub(map_height) / 2;
     let target = world.interactable_in_front().is_some() || world.cooling_in_front().is_some();
+    let pad_target = world
+        .player
+        .facing
+        .adjacent(world.player.x, world.player.y)
+        .filter(|&(x, y)| world.floor.tile(x, y) == Some(Tile::RackPad));
     let buffer = frame.buffer_mut();
 
     for sy in 0..height {
@@ -163,7 +173,9 @@ fn render_map(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
                             .set_bg(RACK_BODY);
                     }
                 }
-                if target && (tx, ty) == (world.player.x, world.player.y) {
+                if (target && (tx, ty) == (world.player.x, world.player.y))
+                    || pad_target == Some((tx, ty))
+                {
                     let corner = match (px, py) {
                         (0, 0) => Some('┌'),
                         (7, 0) => Some('┐'),
@@ -172,9 +184,7 @@ fn render_map(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
                         _ => None,
                     };
                     if let Some(corner) = corner {
-                        cell.set_char(corner)
-                            .set_fg(WARNING)
-                            .set_bg(floor_pixel(world, tx, ty, px, py));
+                        cell.set_char(corner).set_fg(WARNING).set_bg(bottom);
                     }
                 }
             } else {
@@ -222,8 +232,18 @@ fn floor_pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize) -> 
 }
 
 fn pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize, phase: bool) -> Color {
-    let base = floor_pixel(world, x, y, px, py);
     let tile = world.floor.tile(x, y);
+    let base = if tile == Some(Tile::RackPad) {
+        match RACK_PAD_TILE_8X8[py].as_bytes()[px] {
+            b'd' => Color::Rgb(210, 92, 18),
+            b'o' => Color::Rgb(245, 130, 32),
+            b'l' => Color::Rgb(255, 182, 108),
+            b'g' => Color::Rgb(255, 234, 212),
+            _ => Color::Rgb(255, 255, 255),
+        }
+    } else {
+        floor_pixel(world, x, y, px, py)
+    };
     if (x, y) == (world.player.x, world.player.y) {
         let east = [
             "..OYYO..", ".OYYYYO.", ".OSSSOOY", ".OSSKSO.", ".OBVVBO.", ".OBVVBO.", "..OPPO..",
@@ -268,6 +288,7 @@ fn pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize, phase: bo
                 b'C' => RACK_BODY,
                 b'S' => rack_color(world, id),
                 b'D' => Color::Rgb(45, 61, 71),
+                b'L' if world.rack_nodes(id).is_empty() => WALL_SHADOW,
                 b'L' if (px + py + usize::from(phase)) % 3 == 0 => CYAN,
                 b'L' => GOOD,
                 _ => base,
@@ -297,7 +318,7 @@ fn pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize, phase: bo
                 _ => base,
             }
         }
-        Some(Tile::Floor) => base,
+        Some(Tile::Floor | Tile::RackPad) => base,
         None => ERROR,
     }
 }
@@ -306,8 +327,8 @@ fn rack_label(world: &WorldState, id: RackId) -> String {
     world
         .racks
         .iter()
-        .position(|rack| rack.id == id)
-        .and_then(|index| (index < 99).then_some(format!("R{:02}", index + 1)))
+        .find(|rack| rack.id == id)
+        .and_then(|_| (id.0 < 99).then_some(format!("R{:02}", id.0 + 1)))
         .unwrap_or_else(|| "R??".to_string())
 }
 
@@ -364,6 +385,10 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
                 .unwrap_or_else(|| "PUE: -- (ingen IT-last)".to_string()),
         ),
         Line::from(format!("Rack med varning: {warnings}")),
+        Line::from(format!(
+            "Rack i lager: {}",
+            world.player_gear.racks_in_inventory
+        )),
         Line::from(""),
         Line::from(format!(
             "Pos: {}, {} | {}",
@@ -380,6 +405,29 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
         .adjacent(world.player.x, world.player.y)
         .and_then(|(x, y)| world.floor.tile(x, y));
     match in_front {
+        Some(Tile::RackPad) => {
+            let pos = world.player.facing.adjacent(world.player.x, world.player.y);
+            lines.push(Line::from("Tom rackyta"));
+            if pos.is_some_and(|(x, y)| !world.floor.has_four_horizontal_neighbors(x, y)) {
+                lines.push(Line::styled(
+                    "För lite vågrätt golv",
+                    Style::default().fg(ERROR),
+                ));
+            } else if world.player_gear.racks_in_inventory == 0 {
+                lines.push(Line::styled(
+                    "Inga rack kvar i lager",
+                    Style::default().fg(WARNING),
+                ));
+            } else {
+                lines.push(Line::styled(
+                    format!(
+                        "[P] Placera rack (Lager: {})",
+                        world.player_gear.racks_in_inventory
+                    ),
+                    Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+                ));
+            }
+        }
         Some(Tile::Rack(id)) => {
             if let Some(rack) = world.racks.iter().find(|rack| rack.id == id) {
                 let nodes = world.rack_nodes(id);
@@ -450,6 +498,22 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
 mod tests {
     use super::*;
     use ratatui::{Terminal, backend::TestBackend};
+
+    #[test]
+    fn rack_pad_uses_specified_pixel_colors() {
+        let world = WorldState::demo();
+        for (y, row) in RACK_PAD_TILE_8X8.iter().enumerate() {
+            for (x, ch) in row.bytes().enumerate() {
+                let expected = match ch {
+                    b'd' => Color::Rgb(210, 92, 18),
+                    b'o' => Color::Rgb(245, 130, 32),
+                    b'l' => Color::Rgb(255, 182, 108),
+                    _ => Color::Rgb(255, 255, 255),
+                };
+                assert_eq!(pixel(&world, 4, 6, x, y, false), expected);
+            }
+        }
+    }
 
     #[test]
     fn sprites_have_distinct_directions_and_animated_details() {

@@ -7,7 +7,7 @@ Projektet använder `ratatui` för gränssnittet och `crossterm` för terminalha
 
 Den nuvarande versionen har ett navigerbart datacentergolv, rack-, nätverks-,
 underhålls- och kylpaneler samt förenklad simulering av serverlast, ström och
-temperatur. MVP-faserna 1–6 är implementerade inom de förenklingar som anges
+temperatur. MVP-faserna 1–7 är implementerade inom de förenklingar som anges
 nedan; övriga delar av den större arkitekturen återstår.
 
 ## Teknisk setup
@@ -45,6 +45,8 @@ dwarf-rack/
         ├── mod.rs
         ├── cooling_view.rs
         ├── floor_view.rs
+        ├── inventory_view.rs
+        ├── item_sprites.rs
         ├── layout.rs
         ├── network_view.rs
         ├── rack_view.rs
@@ -64,7 +66,7 @@ dwarf-rack/
 - Ratatui-terminal
 - Händelsepollning
 - Tangentbordsstyrning
-- Musfångst och vänsterklick för servervyn
+- Musfångst och vänsterklick för servervyn samt mushovring i inventory
 - Återställning av terminalen när programmet avslutas
 
 ### UI-state
@@ -114,6 +116,7 @@ Simuleringsobjekten kan serialiseras med Serde.
 - Port- och kabelpanel med länkstatus, transceivers och fysiska fel
 - Servervy med inramad IP-display, diskfack och klickbar strömknapp med status samt PSU:er och fläktar
 - Serverportar med större uttag, kabeltyp, motpart och färgkodad länkstatus
+- Inventarievy med kategorier, mängder och specifikationer för verktyg och reservdelar
 - Underhållspanel med ESD-status, reservdelar och komponentplatser
 - BMC/SEL-händelselogg för vald server
 
@@ -133,6 +136,15 @@ PUE visas som `--` när IT-effekten är noll.
 Spelaren kan inte gå genom väggar, rack eller kylenheter. Senaste riktningen
 sparas även när rörelsen blockeras. Golvkartan, spelarens position och resten
 av spelvärlden sparas tillsammans.
+Orangevita rackytor är gångbara tills ett rack placeras.
+Rackytorna i ett nytt spel ligger i grupper om fyra, med två rutor mellan
+grupperna vågrätt och tre rutor mellan raderna lodrätt.
+En placering kräver
+fyra andra sammanhängande golv- eller rackytor vågrätt på samma rad; rack,
+kylenheter och väggar bryter sekvensen. Nya spel börjar med tre rackskåp i
+inventariet. Utplacerade rack är tomma, har 42U och dubbla PDU:er samt deltar
+i simuleringen. Blankningspaneler kan installeras via underhållsvyn; montering
+av servrar och switchar från inventariet är ännu inte implementerad.
 
 ### Simulering av ström och temperatur
 
@@ -153,7 +165,16 @@ av spelvärlden sparas tillsammans.
 
 - Teknikerväskan innehåller ESD-armband, optisk effektmätare, fem
   engångsrengörare och ett begränsat lager av RAM, diskar, fläktar,
-  transceivers, kablar och blankningspaneler.
+  transceivers, kablar och blankningspaneler. Nya spel har även en lös
+  1U-server och en lös leaf-switch, två extra 32 GB RAM-moduler och fyra
+  transceivers. Befintliga sparfiler behåller sitt lager; nya fält för lösa
+  enheter blir tomma vid laddning av äldre sparfiler.
+- Inventariet visar faktiska delar och deras tillstånd ur samma lager som
+  underhåll och kabelhantering använder. Val med `Enter` är endast en
+  tillfällig markering: montering direkt från inventariet är ännu inte
+  implementerad. Diskmodell och CPU-modell är ännu inte modellerade.
+- Markerat föremål visas som handritad pixelgrafik i detaljpanelen. Bilden
+  döljs när terminalen är för liten, så att specifikationerna prioriteras.
 - RAM-byte kräver avstängd server och ESD-armband. Försök utan skydd varnas
   innan bekräftelse; om det ändå genomförs förstörs den valda modulen och
   servern går till `Fault`. Kvittera med `Space` i rackläget, stäng av vid
@@ -182,6 +203,9 @@ av spelvärlden sparas tillsammans.
 - Sparning skriver först en separat temporär fil och ersätter sedan sparfilen.
   Fel vid I/O eller ogiltiga data visas i terminalen; misslyckad laddning ändrar
   inte den aktuella spelvärlden.
+- Äldre sparfiler utan racklager laddas med noll rack i lager och behåller sin
+  ursprungliga golvkarta utan nya rackytor. Starta ett nytt spel för att prova
+  rackplacering i demovärlden.
 
 ### Nätverk, Layer 1
 
@@ -258,7 +282,13 @@ C:\Users\Erik\.cargo\bin\cargo.exe run
 
 ### Tangentbordskontroller
 
+- Golv- och rackläge: `I` öppnar inventariet. `←` / `→` eller `Tab` byter
+  kategori; `↑` / `↓`, `k` / `j`, mushovring eller klick väljer föremål.
+  `W` växlar ESD-armband,
+  och `Enter` växlar markerat ESD-armband eller markerar ett annat föremål
+  för framtida montering. `I` eller `Esc` återgår till föregående vy.
 - Golvläge: `WASD` eller piltangenterna flyttar; `E` inspekterar racket eller kylenheten framför spelaren.
+- Golvläge: vänd dig mot en orangevit rackyta och tryck `P` för att placera ett rack.
 - Rackläge: `↑` / `↓` eller `k` / `j` väljer nod; `Space` slår på/av vald nod.
 - Rackläge: `Page Up` / `Page Down` bläddrar bland U-platser; `Home` / `End` går till toppen / botten.
 - Rackläge: `N` öppnar den valda serverns framsida.

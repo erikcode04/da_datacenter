@@ -103,7 +103,10 @@ impl WorldState {
             "ogiltig golvkarta"
         );
         ensure!(
-            self.floor.tile(self.player.x, self.player.y) == Some(Tile::Floor),
+            matches!(
+                self.floor.tile(self.player.x, self.player.y),
+                Some(Tile::Floor | Tile::RackPad)
+            ),
             "ogiltig spelarposition"
         );
         let rack_ids: HashSet<_> = self.racks.iter().map(|rack| rack.id).collect();
@@ -173,6 +176,35 @@ mod tests {
     use crate::sim::SparePart;
 
     #[test]
+    fn placed_rack_and_standing_on_pad_survive_save_load() {
+        use crate::sim::{Direction, RackId, Tile};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("dwarf-rack-pad-{}-{unique}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("save.json");
+        let mut world = WorldState::demo();
+        world.player.x = 4;
+        world.player.y = 5;
+        world.player.facing = Direction::South;
+        let id = world.place_rack_in_front_of_player().unwrap();
+        world.player.x = 9;
+        world.player.y = 6;
+        world.save_to_path(&path).unwrap();
+        let loaded = WorldState::load_from_path(&path).unwrap();
+        assert_eq!(id, RackId(3));
+        assert_eq!(loaded.floor.tile(4, 6), Some(Tile::Rack(id)));
+        assert_eq!(loaded.floor.tile(9, 6), Some(Tile::RackPad));
+        assert_eq!(loaded.player_gear.racks_in_inventory, 2);
+        assert_eq!((loaded.player.x, loaded.player.y), (9, 6));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
     fn save_round_trip_overwrite_and_invalid_data_protect_existing_file() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -220,5 +252,24 @@ mod tests {
         assert!(WorldState::load_from_path(&path).is_err());
         fs::remove_file(&path).unwrap();
         fs::remove_dir(&folder).unwrap();
+    }
+
+    #[test]
+    fn old_gear_json_loads_without_loose_devices() {
+        let world = WorldState::demo();
+        let mut json = serde_json::to_value(&world).unwrap();
+        let gear = json["player_gear"].as_object_mut().unwrap();
+        gear.remove("loose_servers");
+        gear.remove("loose_switches");
+        gear.remove("racks_in_inventory");
+        let loaded: WorldState = serde_json::from_value(json).unwrap();
+        assert!(loaded.player_gear.loose_servers.is_empty());
+        assert!(loaded.player_gear.loose_switches.is_empty());
+        assert_eq!(loaded.player_gear.racks_in_inventory, 0);
+        assert_eq!(
+            loaded.player_gear.spare_parts.len(),
+            world.player_gear.spare_parts.len()
+        );
+        loaded.validate_save().unwrap();
     }
 }

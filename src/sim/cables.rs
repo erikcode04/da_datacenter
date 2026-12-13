@@ -41,7 +41,7 @@ impl CableType {
         matches!(self, Self::MmfOm4 | Self::SmfOs2 | Self::MpoTrunk)
     }
 
-    fn max_length(self) -> f32 {
+    pub fn max_length(self) -> f32 {
         match self {
             Self::Cat6A | Self::MmfOm4 | Self::MpoTrunk => 100.0,
             Self::DacTwinax => 5.0,
@@ -68,6 +68,20 @@ pub enum ConnectorType {
     LcDuplex,
     Mpo12,
     FixedSfp,
+}
+
+impl ConnectorType {
+    pub fn fits(self, form_factor: PortFormFactor) -> bool {
+        match self {
+            Self::Rj45 => form_factor == PortFormFactor::Rj45,
+            Self::FixedSfp => form_factor == PortFormFactor::Sfp28,
+            Self::LcDuplex => matches!(
+                form_factor,
+                PortFormFactor::Sfp28 | PortFormFactor::Qsfp28 | PortFormFactor::QsfpDd
+            ),
+            Self::Mpo12 => matches!(form_factor, PortFormFactor::Qsfp28 | PortFormFactor::QsfpDd),
+        }
+    }
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -147,19 +161,7 @@ pub fn validate_connection(
             max: cable_type.max_length(),
         });
     }
-    let fits = |port: &NetworkPort| match connector {
-        ConnectorType::Rj45 => port.form_factor == PortFormFactor::Rj45,
-        ConnectorType::FixedSfp => port.form_factor == PortFormFactor::Sfp28,
-        ConnectorType::LcDuplex => matches!(
-            port.form_factor,
-            PortFormFactor::Sfp28 | PortFormFactor::Qsfp28 | PortFormFactor::QsfpDd
-        ),
-        ConnectorType::Mpo12 => matches!(
-            port.form_factor,
-            PortFormFactor::Qsfp28 | PortFormFactor::QsfpDd
-        ),
-    };
-    if !fits(a) || !fits(b) {
+    if !connector.fits(a.form_factor) || !connector.fits(b.form_factor) {
         return Err(CableError::IncompatiblePort);
     }
     Ok(())

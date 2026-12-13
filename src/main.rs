@@ -124,7 +124,10 @@ fn run(terminal: &mut Terminal<CrosstermBackend<io::Stdout>>) -> Result<()> {
             match event::read()? {
                 Event::Key(key) if app.handle_key(&mut world, key) => break,
                 Event::Mouse(mouse) => app.handle_mouse(&mut world, mouse),
-                Event::Resize(_, _) => app.server.hitboxes = Default::default(),
+                Event::Resize(_, _) => {
+                    app.server.hitboxes = Default::default();
+                    app.inventory_hitboxes.clear();
+                }
                 _ => {}
             }
         }

@@ -1,5 +1,7 @@
 mod cooling_view;
 mod floor_view;
+mod inventory_view;
+pub mod item_sprites;
 mod layout;
 mod network_view;
 mod rack_view;
@@ -40,7 +42,7 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
             telemetry::render(frame, areas.telemetry, world, rack_id, selected_node_index);
             frame.render_widget(
                 Paragraph::new(
-                    "[↑/↓] Nod [Space] Ström [N] Server [B] Underhåll [F5] Spara [F9] Ladda [Esc] [Q]",
+                    "[↑/↓] Nod [Space] Ström [N] Server [B] Underhåll [I] Inventory [F5/F9] Spara/ladda [Esc] [Q]",
                 ),
                 footer,
             );
@@ -49,6 +51,7 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
             cooling_view::render(frame, frame.area(), world, cooling_id);
         }
         AppMode::Network { .. } => network_view::render(frame, frame.area(), world, &app.network),
+        AppMode::Inventory => inventory_view::render(frame, frame.area(), world, app),
         AppMode::Server {
             rack_id,
             selected_node_index,
@@ -108,6 +111,220 @@ mod tests {
             })
             .collect::<Vec<_>>()
             .join("\n")
+    }
+
+    #[test]
+    fn floor_placement_prompt_and_controls_track_stock() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut world = WorldState::demo();
+        world.player.x = 4;
+        world.player.y = 5;
+        world.player.facing = crate::sim::Direction::South;
+        let mut app = AppState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut terminal = Terminal::new(TestBackend::new(150, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("Placera rack (Lager: 3)"));
+        app.handle_key(&mut world, key(KeyCode::Char('p')));
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("RACK-04"));
+        assert!(screen(&terminal).contains("Rack i lager: 2"));
+        app.handle_key(&mut world, key(KeyCode::Char('e')));
+        assert!(matches!(
+            app.mode,
+            AppMode::Inspect {
+                rack_id: RackId(3),
+                ..
+            }
+        ));
+        app.handle_key(&mut world, key(KeyCode::Char('b')));
+        assert!(matches!(
+            app.mode,
+            AppMode::Repair {
+                rack_id: RackId(3),
+                ..
+            }
+        ));
+        app.handle_key(&mut world, key(KeyCode::Enter));
+        assert!(
+            world.racks[3]
+                .slots
+                .iter()
+                .any(|slot| matches!(slot, crate::sim::RackSlot::BlankingPanel))
+        );
+        app.handle_key(&mut world, key(KeyCode::Esc));
+        app.handle_key(&mut world, key(KeyCode::Esc));
+        world.player.x = 9;
+        world.player.y = 5;
+        world.player.facing = crate::sim::Direction::South;
+        world.player_gear.racks_in_inventory = 0;
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("Inga rack kvar i lager"));
+        app.handle_key(&mut world, key(KeyCode::Char('p')));
+        assert!(app.notice.as_ref().unwrap().contains("inga rack kvar"));
+        app.handle_key(&mut world, key(KeyCode::Char('i')));
+        app.inventory_category = 2;
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("Rackskåp"));
+        assert!(screen(&terminal).contains("x0"));
+        app.handle_key(&mut world, key(KeyCode::Esc));
+        world.floor.tiles[6 * world.floor.width + 7] = crate::sim::Tile::Wall;
+        world.floor.tiles[6 * world.floor.width + 11] = crate::sim::Tile::Wall;
+        app.handle_key(&mut world, key(KeyCode::Char('p')));
+        assert!(app.notice.as_ref().unwrap().contains("fyra sammanhängande"));
+    }
+
+    #[test]
+    fn inventory_navigation_renders_details_and_restores_rack() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut world = WorldState::demo();
+        let mut app = AppState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(&mut world, key(KeyCode::Char('i')));
+        assert!(matches!(app.mode, AppMode::Inventory));
+        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("OSKYDDAD"));
+        assert!(screen(&terminal).contains("ESD-armband"));
+        app.handle_key(&mut world, key(KeyCode::Enter));
+        assert!(world.player_gear.esd_wrist_strap_equipped);
+        app.handle_key(&mut world, key(KeyCode::Char('w')));
+        assert!(!world.player_gear.esd_wrist_strap_equipped);
+        app.handle_key(&mut world, key(KeyCode::Tab));
+        app.handle_key(&mut world, key(KeyCode::Tab));
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("LEAF-SW-04"));
+        assert!(screen(&terminal).contains("NODE-05-APP"));
+        assert!(screen(&terminal).contains("LeafToR"));
+        app.handle_key(&mut world, key(KeyCode::Enter));
+        assert!(app.inventory_choice.is_some());
+        assert!(app.notice.as_ref().unwrap().contains("stöds inte"));
+        app.handle_key(&mut world, key(KeyCode::Esc));
+        assert!(matches!(app.mode, AppMode::Default));
+        app.handle_key(&mut world, key(KeyCode::Char('e')));
+        app.handle_key(&mut world, key(KeyCode::Down));
+        app.rack_scroll = Some(8);
+        app.handle_key(&mut world, key(KeyCode::Char('i')));
+        app.handle_key(&mut world, key(KeyCode::Char('i')));
+        assert!(matches!(
+            app.mode,
+            AppMode::Inspect {
+                rack_id: RackId(0),
+                selected_node_index: 1
+            }
+        ));
+        assert_eq!(app.rack_scroll, Some(8));
+        for (w, h) in [(1, 1), (20, 8), (80, 24)] {
+            app.handle_key(&mut world, key(KeyCode::Char('i')));
+            let mut t = Terminal::new(TestBackend::new(w, h)).unwrap();
+            t.draw(|frame| draw(frame, &world, &mut app)).unwrap();
+            app.handle_key(&mut world, key(KeyCode::Esc));
+        }
+    }
+
+    #[test]
+    fn inventory_hover_updates_preview_and_keeps_keyboard_selection_working() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+        let mut world = WorldState::demo();
+        let mut app = AppState::default();
+        app.handle_key(
+            &mut world,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let image = |terminal: &Terminal<TestBackend>| {
+            let buffer = terminal.backend().buffer();
+            (7..15)
+                .flat_map(|y| {
+                    (80..96).map(move |x| {
+                        let cell = &buffer[(x, y)];
+                        (cell.fg, cell.bg)
+                    })
+                })
+                .collect::<Vec<_>>()
+        };
+        let esd_image = image(&terminal);
+        let rect = app.inventory_hitboxes[1].1;
+        app.handle_mouse(
+            &mut world,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.inventory_selected, 1);
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("Optisk effektmätare"));
+        assert_ne!(esd_image, image(&terminal));
+        app.handle_key(&mut world, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        assert_eq!(app.inventory_selected, 2);
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("One-Click Cleaner"));
+        assert_ne!(
+            app.inventory_choice.as_ref().map(|entry| entry.kind),
+            Some(crate::sim::InventoryItemKind::OneClickCleaner)
+        );
+    }
+
+    #[test]
+    fn inventory_hover_respects_scrolling_and_small_screen_fallback() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+        let mut world = WorldState::demo();
+        let mut app = AppState::default();
+        app.handle_key(
+            &mut world,
+            KeyEvent::new(KeyCode::Char('i'), KeyModifiers::NONE),
+        );
+        let mut terminal = Terminal::new(TestBackend::new(80, 21)).unwrap();
+        for _ in 0..15 {
+            terminal
+                .draw(|frame| draw(frame, &world, &mut app))
+                .unwrap();
+            app.handle_key(&mut world, KeyEvent::new(KeyCode::Down, KeyModifiers::NONE));
+        }
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(app.inventory_scroll > 0);
+        assert!(!screen(&terminal).contains(" ITEM "));
+        let (index, rect) = app.inventory_hitboxes[0];
+        let scroll = app.inventory_scroll;
+        app.handle_mouse(
+            &mut world,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert_eq!(app.inventory_selected, index);
+        assert_eq!(app.inventory_scroll, scroll);
+        assert!(screen(&terminal).contains("Antal: x"));
     }
 
     #[test]

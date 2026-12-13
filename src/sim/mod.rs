@@ -8,7 +8,9 @@ mod world;
 
 pub use cables::{Cable, CableError, CableType};
 pub use floor::{Direction, FloorMap, PlayerState, Tile};
-pub use maintenance::{PlayerGear, RepairAction, SparePart};
+pub use maintenance::{
+    InventoryEntry, InventoryItemKind, ItemCategory, PlayerGear, RepairAction, SparePart,
+};
 pub use network::{
     IpConfig, LinkError, LinkState, NetworkPort, NetworkSwitch, PortFormFactor, PortId, PortKind,
     SwitchTier,
