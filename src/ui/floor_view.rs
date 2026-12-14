@@ -60,7 +60,7 @@ pub fn render(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
     render_overview(frame, overview, world);
     frame.render_widget(
         Paragraph::new(
-            "[WASD/Pilar] Gå [E] Inspektera [P] Placera rack [I] Inventory [F5/F9] Spara/ladda [Q] Avsluta",
+            "[WASD/Pilar] Gå [E] Inspektera [P] Placera [U] Plocka upp [I] Inventory [F5/F9] Spara/ladda [Q] Avsluta",
         ),
         footer,
     );
@@ -452,6 +452,16 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
                     "[E] Öppna rack-konsol",
                     Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
                 ));
+                if !rack
+                    .slots
+                    .iter()
+                    .any(|slot| matches!(slot, crate::sim::RackSlot::Occupied { .. }))
+                {
+                    lines.push(Line::styled(
+                        "[U] Plocka upp rack",
+                        Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+                    ));
+                }
             } else {
                 lines.push(Line::from("Okänt rack"));
             }

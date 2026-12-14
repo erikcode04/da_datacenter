@@ -183,6 +183,44 @@ mod tests {
     }
 
     #[test]
+    fn floor_pickup_shows_context_and_updates_inventory() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut world = WorldState::demo();
+        let mut app = AppState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let mut terminal = Terminal::new(TestBackend::new(150, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(!screen(&terminal).contains("[U] Plocka upp rack"));
+        app.handle_key(&mut world, key(KeyCode::Char('u')));
+        assert!(app.notice.as_ref().unwrap().contains("monterad hårdvara"));
+        world.player.x = 4;
+        world.player.y = 5;
+        world.player.facing = crate::sim::Direction::South;
+        app.handle_key(&mut world, key(KeyCode::Char('p')));
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("[U] Plocka upp rack"));
+        app.handle_key(&mut world, key(KeyCode::Char('u')));
+        assert!(app.notice.as_ref().unwrap().contains("RACK-04"));
+        app.handle_key(&mut world, key(KeyCode::Char('i')));
+        app.inventory_category = 2;
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(
+            screen(&terminal)
+                .lines()
+                .any(|line| line.contains("Rackskåp") && line.contains("x3"))
+        );
+        app.handle_key(&mut world, key(KeyCode::Esc));
+        app.handle_key(&mut world, key(KeyCode::Char('p')));
+        assert!(world.interactable_in_front().is_some());
+    }
+
+    #[test]
     fn inventory_navigation_renders_details_and_restores_rack() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut world = WorldState::demo();

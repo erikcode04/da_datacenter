@@ -191,6 +191,9 @@ mod tests {
         world.player.y = 5;
         world.player.facing = Direction::South;
         let id = world.place_rack_in_front_of_player().unwrap();
+        world.pickup_rack_in_front().unwrap();
+        let id_again = world.place_rack_in_front_of_player().unwrap();
+        assert_eq!(id_again, id);
         world.player.x = 9;
         world.player.y = 6;
         world.save_to_path(&path).unwrap();

@@ -282,6 +282,15 @@ impl AppState {
                         Err(error) => format!("Kunde inte placera rack: {error}"),
                     });
                 }
+                KeyCode::Char('u' | 'U') => {
+                    self.notice = Some(match world.pickup_rack_in_front() {
+                        Ok((label, panels)) => {
+                            self.rack_scroll = None;
+                            format!("Plockade upp {label}; {panels} blankningspaneler återfördes.")
+                        }
+                        Err(error) => format!("Kan inte plocka upp rack: {error}"),
+                    });
+                }
                 _ => {}
             },
             AppMode::Inspect {

@@ -77,6 +77,24 @@ pub enum PlaceRackError {
     NoRackId,
 }
 
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum PickupRackError {
+    #[error("inget rack framför spelaren")]
+    NoRack,
+    #[error("racket finns inte i spelvärlden")]
+    MissingRack,
+    #[error("racket innehåller monterad hårdvara (servrar/switchar)")]
+    Occupied,
+    #[error("racket har anslutna kablar")]
+    ConnectedCable,
+    #[error("racket har en ansluten rear-door-kylare")]
+    CoolingAttached,
+    #[error("racket förekommer på flera platser på golvet")]
+    DuplicateTile,
+    #[error("racklagret är fullt")]
+    InventoryFull,
+}
+
 impl Rack {
     fn new(id: RackId, label: String, total_u: u8) -> Self {
         Self {
@@ -1177,6 +1195,71 @@ impl WorldState {
         }
     }
 
+    pub fn pickup_rack_in_front(&mut self) -> Result<(String, usize), PickupRackError> {
+        let (x, y) = self
+            .player
+            .facing
+            .adjacent(self.player.x, self.player.y)
+            .ok_or(PickupRackError::NoRack)?;
+        let Some(Tile::Rack(id)) = self.floor.tile(x, y) else {
+            return Err(PickupRackError::NoRack);
+        };
+        let index = self
+            .racks
+            .iter()
+            .position(|rack| rack.id == id)
+            .ok_or(PickupRackError::MissingRack)?;
+        let rack = &self.racks[index];
+        if rack
+            .slots
+            .iter()
+            .any(|slot| matches!(slot, RackSlot::Occupied { .. }))
+        {
+            return Err(PickupRackError::Occupied);
+        }
+        if self.cables.iter().any(|cable| {
+            [cable.end_a, cable.end_b].iter().any(|port| {
+                self.device_location(port.owner)
+                    .is_some_and(|location| location.0 == id)
+            })
+        }) {
+            return Err(PickupRackError::ConnectedCable);
+        }
+        if self.cooling_units.iter().any(
+            |unit| matches!(unit.unit_type, CoolingType::RearDoorHx { rack_id } if rack_id == id),
+        ) {
+            return Err(PickupRackError::CoolingAttached);
+        }
+        if self
+            .floor
+            .tiles
+            .iter()
+            .filter(|tile| **tile == Tile::Rack(id))
+            .count()
+            != 1
+        {
+            return Err(PickupRackError::DuplicateTile);
+        }
+        let count = self
+            .player_gear
+            .racks_in_inventory
+            .checked_add(1)
+            .ok_or(PickupRackError::InventoryFull)?;
+        let panels = rack
+            .slots
+            .iter()
+            .filter(|slot| matches!(slot, RackSlot::BlankingPanel))
+            .count();
+        let label = rack.label.clone();
+        self.racks.remove(index);
+        self.floor.tiles[y * self.floor.width + x] = Tile::RackPad;
+        self.player_gear.racks_in_inventory = count;
+        self.player_gear
+            .spare_parts
+            .extend(std::iter::repeat_n(super::SparePart::BlankingPanel, panels));
+        Ok((label, panels))
+    }
+
     pub fn cooling_in_front(&self) -> Option<CoolingId> {
         let (x, y) = self.player.facing.adjacent(self.player.x, self.player.y)?;
         match self.floor.tile(x, y)? {
@@ -1189,6 +1272,76 @@ impl WorldState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn pickup_returns_rack_and_blanking_panels_and_allows_replacement() {
+        let mut world = WorldState::demo();
+        world.player.x = 4;
+        world.player.y = 5;
+        world.player.facing = Direction::South;
+        let id = world.place_rack_in_front_of_player().unwrap();
+        let panels = world.player_gear.count_blanking_panels();
+        world
+            .repair(id, 0, super::super::RepairAction::BlankingPanel(0))
+            .unwrap();
+        let (label, returned) = world.pickup_rack_in_front().unwrap();
+        assert_eq!((label.as_str(), returned), ("RACK-04", 1));
+        assert_eq!(world.player_gear.count_blanking_panels(), panels);
+        assert_eq!(world.player_gear.racks_in_inventory, 3);
+        assert!(world.racks.iter().all(|rack| rack.id != id));
+        assert_eq!(world.floor.tile(4, 6), Some(Tile::RackPad));
+        let replacement = world.place_rack_in_front_of_player().unwrap();
+        assert_eq!(world.floor.tile(4, 6), Some(Tile::Rack(replacement)));
+        assert_eq!(world.player_gear.racks_in_inventory, 2);
+        world.pickup_rack_in_front().unwrap();
+        world.try_move_player(Direction::South);
+        assert_eq!((world.player.x, world.player.y), (4, 6));
+    }
+
+    #[test]
+    fn pickup_refuses_mounted_devices_cooling_and_full_inventory_atomically() {
+        for device in [DeviceId::Server(NodeId(0)), DeviceId::Switch(SwitchId(0))] {
+            let mut world = WorldState::demo();
+            world.player.x = 4;
+            world.player.y = 5;
+            world.player.facing = Direction::South;
+            let id = world.place_rack_in_front_of_player().unwrap();
+            world.racks.iter_mut().find(|r| r.id == id).unwrap().slots[0] = RackSlot::Occupied {
+                device_id: device,
+                is_bottom_u: true,
+            };
+            let before = serde_json::to_value(&world).unwrap();
+            assert_eq!(world.pickup_rack_in_front(), Err(PickupRackError::Occupied));
+            assert_eq!(serde_json::to_value(&world).unwrap(), before);
+        }
+        let mut world = WorldState::demo();
+        world.player.x = 4;
+        world.player.y = 5;
+        world.player.facing = Direction::South;
+        let id = world.place_rack_in_front_of_player().unwrap();
+        world.cooling_units.push(CoolingUnit::demo(
+            CoolingId(2),
+            CoolingType::RearDoorHx { rack_id: id },
+        ));
+        let before = serde_json::to_value(&world).unwrap();
+        assert_eq!(
+            world.pickup_rack_in_front(),
+            Err(PickupRackError::CoolingAttached)
+        );
+        assert_eq!(serde_json::to_value(&world).unwrap(), before);
+        world.cooling_units.pop();
+        world.player_gear.racks_in_inventory = u32::MAX;
+        let before = serde_json::to_value(&world).unwrap();
+        assert_eq!(
+            world.pickup_rack_in_front(),
+            Err(PickupRackError::InventoryFull)
+        );
+        assert_eq!(serde_json::to_value(&world).unwrap(), before);
+        world.player.x = 1;
+        world.player.y = 1;
+        world.player.facing = Direction::East;
+        assert_eq!(world.pickup_rack_in_front(), Err(PickupRackError::NoRack));
+    }
 
     #[test]
     fn demo_rack_pads_form_groups_with_requested_spacing() {
