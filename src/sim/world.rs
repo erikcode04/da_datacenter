@@ -95,6 +95,38 @@ pub enum PickupRackError {
     InventoryFull,
 }
 
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum UnmountError {
+    #[error("racket finns inte")]
+    MissingRack,
+    #[error("ingen enhet på vald U-plats")]
+    NoDevice,
+    #[error("enheten finns inte i spelvärlden")]
+    MissingDevice,
+    #[error(
+        "Kan inte ta ut {hostname}: koppla loss alla kablar först ({count} portar anslutna, t.ex. {example})."
+    )]
+    CablesConnected {
+        hostname: String,
+        count: usize,
+        example: String,
+    },
+    #[error("Kan inte ta ut {0}: stäng av servern först (Space).")]
+    ServerPowered(String),
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum MountDeviceError {
+    #[error("racket finns inte")]
+    MissingRack,
+    #[error("enheten finns inte i inventariet")]
+    NotInInventory,
+    #[error("enhetens ID används redan i racket eller världen")]
+    DuplicateDevice,
+    #[error("enheten får inte plats: {0}")]
+    Rack(#[from] MountError),
+}
+
 impl Rack {
     fn new(id: RackId, label: String, total_u: u8) -> Self {
         Self {
@@ -1260,6 +1292,162 @@ impl WorldState {
         Ok((label, panels))
     }
 
+    pub fn device_connected_ports(&self, device: DeviceId) -> Vec<String> {
+        self.ports()
+            .filter(|port| port.id.owner == device)
+            .filter(|port| {
+                port.connected_cable.is_some()
+                    || self
+                        .cables
+                        .iter()
+                        .any(|cable| cable.end_a == port.id || cable.end_b == port.id)
+            })
+            .map(|port| port.name.clone())
+            .collect()
+    }
+
+    pub fn device_connected_cable_count(&self, device: DeviceId) -> usize {
+        self.device_connected_ports(device).len()
+    }
+
+    pub fn unmount_device_from_rack(
+        &mut self,
+        rack_id: RackId,
+        slot_index: usize,
+    ) -> Result<DeviceId, UnmountError> {
+        let rack_index = self
+            .racks
+            .iter()
+            .position(|rack| rack.id == rack_id)
+            .ok_or(UnmountError::MissingRack)?;
+        let device = match self.racks[rack_index].slots.get(slot_index) {
+            Some(RackSlot::Occupied { device_id, .. }) => *device_id,
+            _ => return Err(UnmountError::NoDevice),
+        };
+        let hostname = match device {
+            DeviceId::Server(id) => self
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .map(|node| node.hostname.clone()),
+            DeviceId::Switch(id) => self
+                .switches
+                .iter()
+                .find(|switch| switch.id == id)
+                .map(|switch| switch.hostname.clone()),
+        }
+        .ok_or(UnmountError::MissingDevice)?;
+        let connected = self.device_connected_ports(device);
+        if let Some(example) = connected.first() {
+            return Err(UnmountError::CablesConnected {
+                hostname,
+                count: self.device_connected_cable_count(device),
+                example: example.clone(),
+            });
+        }
+        if let DeviceId::Server(id) = device {
+            let powered = self
+                .nodes
+                .iter()
+                .find(|node| node.id == id)
+                .is_some_and(|node| {
+                    matches!(
+                        node.power_state,
+                        PowerState::Running | PowerState::BootingPost(_)
+                    )
+                });
+            if powered {
+                return Err(UnmountError::ServerPowered(hostname));
+            }
+        }
+        for slot in &mut self.racks[rack_index].slots {
+            if matches!(slot, RackSlot::Occupied { device_id, .. } if *device_id == device) {
+                *slot = RackSlot::Empty;
+            }
+        }
+        match device {
+            DeviceId::Server(id) => {
+                let index = self.nodes.iter().position(|node| node.id == id);
+                if let Some(index) = index {
+                    let node = self.nodes.remove(index);
+                    self.player_gear.loose_servers.push(node);
+                }
+            }
+            DeviceId::Switch(id) => {
+                let index = self.switches.iter().position(|switch| switch.id == id);
+                if let Some(index) = index {
+                    let switch = self.switches.remove(index);
+                    self.player_gear.loose_switches.push(switch);
+                }
+            }
+        }
+        self.update_network();
+        Ok(device)
+    }
+
+    pub fn mount_device_in_rack(
+        &mut self,
+        rack_id: RackId,
+        device: DeviceId,
+        start_u: u8,
+    ) -> Result<(), MountDeviceError> {
+        let height = match device {
+            DeviceId::Server(id) => self
+                .player_gear
+                .loose_servers
+                .iter()
+                .find(|node| node.id == id)
+                .map(|node| node.u_height),
+            DeviceId::Switch(id) => self
+                .player_gear
+                .loose_switches
+                .iter()
+                .find(|switch| switch.id == id)
+                .map(|_| 1),
+        }
+        .ok_or(MountDeviceError::NotInInventory)?;
+        let duplicate = match device {
+            DeviceId::Server(id) => self.nodes.iter().any(|node| node.id == id),
+            DeviceId::Switch(id) => self.switches.iter().any(|switch| switch.id == id),
+        };
+        if duplicate {
+            return Err(MountDeviceError::DuplicateDevice);
+        }
+        self.racks
+            .iter_mut()
+            .find(|rack| rack.id == rack_id)
+            .ok_or(MountDeviceError::MissingRack)?
+            .mount(device, start_u, height)?;
+        match device {
+            DeviceId::Server(id) => {
+                let index = self
+                    .player_gear
+                    .loose_servers
+                    .iter()
+                    .position(|node| node.id == id)
+                    .expect("checked above");
+                let mut node = self.player_gear.loose_servers.remove(index);
+                node.power_state = PowerState::Off;
+                node.cpu_load = 0.0;
+                node.power_w = 0.0;
+                node.throttled = false;
+                self.nodes.push(node);
+            }
+            DeviceId::Switch(id) => {
+                let index = self
+                    .player_gear
+                    .loose_switches
+                    .iter()
+                    .position(|switch| switch.id == id)
+                    .expect("checked above");
+                let switch = self.player_gear.loose_switches.remove(index);
+                self.switches.push(switch);
+            }
+        }
+        self.update_network();
+        Ok(())
+    }
+
     pub fn cooling_in_front(&self) -> Option<CoolingId> {
         let (x, y) = self.player.facing.adjacent(self.player.x, self.player.y)?;
         match self.floor.tile(x, y)? {
@@ -1272,6 +1460,115 @@ impl WorldState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn mount_loose_server_and_switch_and_reject_bad_positions() {
+        let mut world = WorldState::demo();
+        let server = DeviceId::Server(NodeId(4));
+        let switch = DeviceId::Switch(SwitchId(6));
+        world.mount_device_in_rack(RackId(1), server, 2).unwrap();
+        world.mount_device_in_rack(RackId(1), switch, 3).unwrap();
+        assert!(world.player_gear.loose_servers.is_empty());
+        assert!(world.player_gear.loose_switches.is_empty());
+        let rack = &world.racks[1];
+        assert!(matches!(
+            rack.slots[1],
+            RackSlot::Occupied { device_id, is_bottom_u: true } if device_id == server
+        ));
+        assert!(
+            matches!(rack.slots[2], RackSlot::Occupied { device_id, .. } if device_id == switch)
+        );
+        assert_eq!(
+            world
+                .nodes
+                .iter()
+                .find(|n| n.id == NodeId(4))
+                .unwrap()
+                .power_state,
+            PowerState::Off
+        );
+        assert_eq!(
+            world.mount_device_in_rack(RackId(1), server, 5),
+            Err(MountDeviceError::NotInInventory)
+        );
+        let mut world = WorldState::demo();
+        world.nodes[0].u_height = 2;
+        let mut tall = world.nodes[0].clone();
+        tall.id = NodeId(9);
+        world.player_gear.loose_servers.push(tall);
+        let tall = DeviceId::Server(NodeId(9));
+        assert_eq!(
+            world.mount_device_in_rack(RackId(1), tall, 42),
+            Err(MountDeviceError::Rack(MountError::OutOfBounds))
+        );
+        assert_eq!(
+            world.mount_device_in_rack(RackId(0), tall, 1),
+            Err(MountDeviceError::Rack(MountError::Occupied))
+        );
+    }
+
+    #[test]
+    fn unmount_requires_no_cables_and_server_off_then_preserves_state() {
+        let mut world = WorldState::demo();
+        let device = DeviceId::Server(NodeId(3));
+        let slot = world.racks[2]
+            .slots
+            .iter()
+            .position(|s| matches!(s, RackSlot::Occupied { device_id, .. } if *device_id == device))
+            .unwrap();
+        assert!(matches!(
+            world.unmount_device_from_rack(RackId(2), slot),
+            Err(UnmountError::CablesConnected { count: 2, .. })
+        ));
+        let nic = PortId {
+            owner: device,
+            kind: PortKind::Nic(0),
+        };
+        let bmc = PortId {
+            owner: device,
+            kind: PortKind::Bmc,
+        };
+        world.disconnect_port(nic).unwrap();
+        let error = world.unmount_device_from_rack(RackId(2), slot).unwrap_err();
+        assert!(
+            matches!(error, UnmountError::CablesConnected { count: 1, ref example, .. } if example == "bmc0" || !example.is_empty())
+        );
+        world.disconnect_port(bmc).unwrap();
+        assert_eq!(world.device_connected_cable_count(device), 0);
+        world.nodes[3].power_state = PowerState::Running;
+        assert!(matches!(
+            world.unmount_device_from_rack(RackId(2), slot),
+            Err(UnmountError::ServerPowered(_))
+        ));
+        world.nodes[3].power_state = PowerState::Off;
+        world.nodes[3].hostname = "KEEP-ME".into();
+        world.unmount_device_from_rack(RackId(2), slot).unwrap();
+        assert!(world.nodes.iter().all(|node| node.id != NodeId(3)));
+        assert!(
+            world.racks[2].slots.iter().all(
+                |s| !matches!(s, RackSlot::Occupied { device_id, .. } if *device_id == device)
+            )
+        );
+        let kept = world.player_gear.loose_servers.last().unwrap();
+        assert_eq!(kept.hostname, "KEEP-ME");
+        assert!(kept.nics[0].ip_config.is_some());
+        world.mount_device_in_rack(RackId(0), device, 10).unwrap();
+        assert!(world.nodes.iter().any(|node| node.hostname == "KEEP-ME"));
+    }
+
+    #[test]
+    fn unmount_switch_with_cable_is_denied() {
+        let mut world = WorldState::demo();
+        let slot = 41;
+        assert!(matches!(
+            world.unmount_device_from_rack(RackId(0), slot),
+            Err(UnmountError::CablesConnected { .. })
+        ));
+        assert_eq!(
+            world.unmount_device_from_rack(RackId(0), 5),
+            Err(UnmountError::NoDevice)
+        );
+    }
 
     #[test]
     fn pickup_returns_rack_and_blanking_panels_and_allows_replacement() {

@@ -42,7 +42,7 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
             telemetry::render(frame, areas.telemetry, world, rack_id, selected_node_index);
             frame.render_widget(
                 Paragraph::new(
-                    "[↑/↓] Nod [Space] Ström [N] Server [B] Underhåll [I] Inventory [F5/F9] Spara/ladda [Esc] [Q]",
+                    "[↑/↓] Nod [Space] Ström [N] Server [B] Underhåll [U] Ta ut enhet [I] Inventory [F5/F9] [Esc] [Q]",
                 ),
                 footer,
             );
@@ -221,6 +221,49 @@ mod tests {
     }
 
     #[test]
+    fn repair_view_mounts_from_inventory_and_unmounts_with_u() {
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
+        let mut world = WorldState::demo();
+        world.player.x = 4;
+        world.player.y = 5;
+        world.player.facing = crate::sim::Direction::South;
+        let mut app = AppState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        app.handle_key(&mut world, key(KeyCode::Char('p')));
+        app.handle_key(&mut world, key(KeyCode::Char('e')));
+        app.handle_key(&mut world, key(KeyCode::Char('b')));
+        app.handle_key(&mut world, key(KeyCode::Char('m')));
+        assert!(app.repair_message.contains("inventariet"));
+        app.handle_key(&mut world, key(KeyCode::Char('i')));
+        app.handle_key(&mut world, key(KeyCode::Tab));
+        app.handle_key(&mut world, key(KeyCode::Tab));
+        app.handle_key(&mut world, key(KeyCode::Enter));
+        app.handle_key(&mut world, key(KeyCode::Esc));
+        assert!(matches!(app.mode, AppMode::Repair { .. }));
+        app.handle_key(&mut world, key(KeyCode::Char('m')));
+        assert!(world.player_gear.loose_switches.is_empty());
+        assert_eq!(
+            world.racks[3]
+                .slots
+                .iter()
+                .filter(|s| matches!(s, crate::sim::RackSlot::Occupied { .. }))
+                .count(),
+            1
+        );
+        let mut terminal = Terminal::new(TestBackend::new(150, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        app.handle_key(&mut world, key(KeyCode::Up));
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("LEAF-SW-04 [1U] — [U] ta ut"));
+        app.handle_key(&mut world, key(KeyCode::Char('u')));
+        assert_eq!(world.player_gear.loose_switches.len(), 1);
+    }
+
+    #[test]
     fn inventory_navigation_renders_details_and_restores_rack() {
         use crossterm::event::{KeyCode, KeyEvent, KeyModifiers};
         let mut world = WorldState::demo();
@@ -248,7 +291,7 @@ mod tests {
         assert!(screen(&terminal).contains("LeafToR"));
         app.handle_key(&mut world, key(KeyCode::Enter));
         assert!(app.inventory_choice.is_some());
-        assert!(app.notice.as_ref().unwrap().contains("stöds inte"));
+        assert!(app.notice.as_ref().unwrap().contains("[M]"));
         app.handle_key(&mut world, key(KeyCode::Esc));
         assert!(matches!(app.mode, AppMode::Default));
         app.handle_key(&mut world, key(KeyCode::Char('e')));

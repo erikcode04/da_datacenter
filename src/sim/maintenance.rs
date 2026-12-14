@@ -159,6 +159,22 @@ impl PlayerGear {
         self.count(|part| matches!(part, SparePart::Transceiver(optic) if optic.model == model))
     }
 
+    pub fn loose_device_for_entry(&self, entry: &InventoryEntry) -> Option<super::DeviceId> {
+        match entry.kind {
+            InventoryItemKind::LooseServer => self
+                .loose_servers
+                .iter()
+                .find(|node| entry.name == format!("[{}U SRV] {}", node.u_height, node.hostname))
+                .map(|node| super::DeviceId::Server(node.id)),
+            InventoryItemKind::LooseSwitch => self
+                .loose_switches
+                .iter()
+                .find(|switch| entry.name == format!("[1U SW] {}", switch.hostname))
+                .map(|switch| super::DeviceId::Switch(switch.id)),
+            _ => None,
+        }
+    }
+
     pub fn grouped_items(&self) -> Vec<(ItemCategory, Vec<InventoryEntry>)> {
         use ItemCategory::*;
         let mut groups = vec![
@@ -370,6 +386,7 @@ pub enum RepairAction {
     Drive(usize),
     Fan(usize),
     BlankingPanel(usize),
+    Device(usize),
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
@@ -399,6 +416,16 @@ impl WorldState {
         if let Some(rack) = self.racks.iter().find(|rack| rack.id == rack_id) {
             actions.extend(rack.slots.iter().enumerate().filter_map(|(index, slot)| {
                 matches!(slot, RackSlot::Empty).then_some(RepairAction::BlankingPanel(index))
+            }));
+            actions.extend(rack.slots.iter().enumerate().filter_map(|(index, slot)| {
+                matches!(
+                    slot,
+                    RackSlot::Occupied {
+                        is_bottom_u: true,
+                        ..
+                    }
+                )
+                .then_some(RepairAction::Device(index))
             }));
         }
         actions
@@ -663,6 +690,9 @@ impl WorldState {
         selected: usize,
         action: RepairAction,
     ) -> Result<(), RepairError> {
+        if matches!(action, RepairAction::Device(_)) {
+            return Err(RepairError::InvalidSlot);
+        }
         if let RepairAction::BlankingPanel(index) = action {
             let rack = self
                 .racks
@@ -704,7 +734,7 @@ impl WorldState {
             RepairAction::Ram(index) => index < node.dimm_slots.len(),
             RepairAction::Drive(index) => index < node.storage_bays.len(),
             RepairAction::Fan(index) => index < node.fans.len(),
-            RepairAction::BlankingPanel(_) => unreachable!(),
+            RepairAction::BlankingPanel(_) | RepairAction::Device(_) => unreachable!(),
         };
         if !valid {
             return Err(RepairError::InvalidSlot);

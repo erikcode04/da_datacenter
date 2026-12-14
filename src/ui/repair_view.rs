@@ -109,7 +109,41 @@ pub fn render(
                         .unwrap_or_else(|| "saknas".into())
                 ),
                 RepairAction::BlankingPanel(i) => {
-                    format!("U{:02}: installera blankningspanel", i + 1)
+                    format!(
+                        "U{:02}: tom — [Enter] blankningspanel, [M] montera vald enhet",
+                        i + 1
+                    )
+                }
+                RepairAction::Device(i) => {
+                    let name = match world
+                        .racks
+                        .iter()
+                        .find(|rack| rack.id == rack_id)
+                        .and_then(|rack| rack.slots.get(*i))
+                    {
+                        Some(crate::sim::RackSlot::Occupied {
+                            device_id: crate::sim::DeviceId::Server(id),
+                            ..
+                        }) => world
+                            .nodes
+                            .iter()
+                            .find(|node| node.id == *id)
+                            .map(|node| format!("{} [{}U]", node.hostname, node.u_height)),
+                        Some(crate::sim::RackSlot::Occupied {
+                            device_id: crate::sim::DeviceId::Switch(id),
+                            ..
+                        }) => world
+                            .switches
+                            .iter()
+                            .find(|switch| switch.id == *id)
+                            .map(|switch| format!("{} [1U]", switch.hostname)),
+                        _ => None,
+                    };
+                    format!(
+                        "U{:02}: {} — [U] ta ut",
+                        i + 1,
+                        name.unwrap_or_else(|| "okänd enhet".into())
+                    )
                 }
             };
             let item = ListItem::new(text);
@@ -138,5 +172,5 @@ pub fn render(
             .block(Block::default().title(" STATUS ").borders(Borders::ALL)),
         status,
     );
-    frame.render_widget(Paragraph::new("[↑/↓] Välj [Enter] Byt/installera [W] ESD  RAM kräver OFF + ESD\n[Esc] Tillbaka  [F5] Spara  [F9] Ladda  [Q] Avsluta"), footer);
+    frame.render_widget(Paragraph::new("[↑/↓] Välj [Enter] Byt/installera [M] Montera [U] Ta ut [I] Inventarie [W] ESD\n[Esc] Tillbaka  [F5] Spara  [F9] Ladda  [Q] Avsluta"), footer);
 }

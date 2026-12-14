@@ -365,6 +365,29 @@ impl AppState {
                         self.inventory_selected = 0;
                         self.mode = AppMode::Inventory;
                     }
+                    KeyCode::Char('u' | 'U') => {
+                        let device = world
+                            .rack_nodes(*rack_id)
+                            .get(*selected_node_index)
+                            .map(|node| crate::sim::DeviceId::Server(node.id));
+                        let slot = device.and_then(|device| {
+                            world.racks.iter().find(|r| r.id == *rack_id)?.slots.iter().position(
+                                |slot| matches!(slot, crate::sim::RackSlot::Occupied { device_id, .. } if *device_id == device),
+                            )
+                        });
+                        self.notice = Some(match slot {
+                            Some(slot) => match world.unmount_device_from_rack(*rack_id, slot) {
+                                Ok(_) => {
+                                    *selected_node_index = (*selected_node_index)
+                                        .min(world.rack_nodes(*rack_id).len().saturating_sub(1));
+                                    self.rack_scroll = None;
+                                    "Enheten togs ut och ligger i inventariet.".into()
+                                }
+                                Err(error) => error.to_string(),
+                            },
+                            None => "Ingen server är vald.".into(),
+                        });
+                    }
                     KeyCode::Char('b' | 'B') => {
                         self.repair_selected = 0;
                         self.repair_message.clear();
@@ -636,7 +659,66 @@ impl AppState {
                             }
                         );
                     }
+                    KeyCode::Char('i' | 'I') => {
+                        self.inventory_previous = Some(AppMode::Repair {
+                            rack_id: *rack_id,
+                            selected_node_index: *selected_node_index,
+                        });
+                        self.inventory_selected = 0;
+                        self.mode = AppMode::Inventory;
+                    }
+                    KeyCode::Char('m' | 'M') => {
+                        self.repair_confirm = None;
+                        self.repair_message = match selected {
+                            Some(RepairAction::BlankingPanel(index)) => {
+                                match self
+                                    .inventory_choice
+                                    .as_ref()
+                                    .and_then(|entry| world.player_gear.loose_device_for_entry(entry))
+                                {
+                                    Some(device) => match u8::try_from(index + 1) {
+                                        Ok(start_u) => {
+                                            match world.mount_device_in_rack(*rack_id, device, start_u)
+                                            {
+                                                Ok(()) => {
+                                                    self.inventory_choice = None;
+                                                    format!("Enheten monterades på U{start_u:02}.")
+                                                }
+                                                Err(error) => format!("Montering: {error}"),
+                                            }
+                                        }
+                                        Err(_) => "Montering: ogiltig U-plats.".into(),
+                                    },
+                                    None => "Markera en lös server/switch i inventariet ([I] → Enter) först.".into(),
+                                }
+                            }
+                            _ => "Välj en tom U-plats för att montera en enhet.".into(),
+                        };
+                        let count = world.repair_options(*rack_id, *selected_node_index).len();
+                        self.repair_selected = self.repair_selected.min(count.saturating_sub(1));
+                    }
+                    KeyCode::Char('u' | 'U') => {
+                        self.repair_confirm = None;
+                        self.repair_message = match selected {
+                            Some(RepairAction::Device(index)) => {
+                                match world.unmount_device_from_rack(*rack_id, index) {
+                                    Ok(_) => "Enheten togs ut och ligger i inventariet.".into(),
+                                    Err(error) => error.to_string(),
+                                }
+                            }
+                            _ => "Välj en monterad enhet för att ta ut den.".into(),
+                        };
+                        let count = world.repair_options(*rack_id, *selected_node_index).len();
+                        self.repair_selected = self.repair_selected.min(count.saturating_sub(1));
+                        *selected_node_index = (*selected_node_index)
+                            .min(world.rack_nodes(*rack_id).len().saturating_sub(1));
+                    }
                     KeyCode::Enter => {
+                        if matches!(selected, Some(RepairAction::Device(_))) {
+                            self.repair_message =
+                                "Tryck [U] för att ta ut den valda enheten.".into();
+                            return false;
+                        }
                         if let Some(action) = selected {
                             let unsafe_ram = matches!(action, RepairAction::Ram(_))
                                 && (!world.player_gear.esd_wrist_strap_equipped
@@ -709,7 +791,7 @@ impl AppState {
                             } else if entry.count > 0 {
                                 self.inventory_choice = Some((*entry).clone());
                                 self.notice = Some(
-                                    "Markerad för framtida montering; montering stöds inte ännu."
+                                    "Markerad. Öppna underhåll [B], välj en tom U-plats och tryck [M] för att montera."
                                         .into(),
                                 );
                             } else {

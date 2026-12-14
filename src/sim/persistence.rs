@@ -118,6 +118,18 @@ impl WorldState {
                 && switch_ids.len() == self.switches.len(),
             "dubbla enhets-ID:n"
         );
+        ensure!(
+            self.player_gear
+                .loose_servers
+                .iter()
+                .all(|node| !node_ids.contains(&node.id))
+                && self
+                    .player_gear
+                    .loose_switches
+                    .iter()
+                    .all(|switch| !switch_ids.contains(&switch.id)),
+            "lös enhet har samma ID som en monterad enhet"
+        );
         for rack in &self.racks {
             ensure!(
                 rack.slots.len() == usize::from(rack.total_u),
@@ -174,6 +186,50 @@ impl WorldState {
 mod tests {
     use super::*;
     use crate::sim::SparePart;
+
+    #[test]
+    fn moved_devices_survive_save_load() {
+        use crate::sim::{PortId, PortKind};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("dwarf-rack-mount-{}-{unique}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("save.json");
+        let mut world = WorldState::demo();
+        let device = DeviceId::Server(crate::sim::world::NodeId(3));
+        for kind in [PortKind::Nic(0), PortKind::Bmc] {
+            world
+                .disconnect_port(PortId {
+                    owner: device,
+                    kind,
+                })
+                .unwrap();
+        }
+        let slot = world.racks[2]
+            .slots
+            .iter()
+            .position(|s| matches!(s, RackSlot::Occupied { device_id, .. } if *device_id == device))
+            .unwrap();
+        world
+            .unmount_device_from_rack(crate::sim::RackId(2), slot)
+            .unwrap();
+        world
+            .mount_device_in_rack(crate::sim::RackId(0), device, 10)
+            .unwrap();
+        world.save_to_path(&path).unwrap();
+        let loaded = WorldState::load_from_path(&path).unwrap();
+        assert!(matches!(
+            loaded.racks[0].slots[9],
+            RackSlot::Occupied { device_id, is_bottom_u: true } if device_id == device
+        ));
+        assert!(matches!(loaded.racks[2].slots[slot], RackSlot::Empty));
+        assert_eq!(loaded.nodes.len(), world.nodes.len());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
 
     #[test]
     fn placed_rack_and_standing_on_pad_survive_save_load() {
