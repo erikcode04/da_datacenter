@@ -208,6 +208,32 @@ pub struct ItemSprite {
     cable: Option<CableType>,
 }
 
+const EMPTY_SLOT: [&str; 16] = [
+    "................",
+    "................",
+    "................",
+    "................",
+    "..dddddddddddd..",
+    "..dkkkkkkkkkkd..",
+    "..dk.kk.kk.kkd..",
+    "..dkkkkkkkkkkd..",
+    "..dkkkkkkkkkkd..",
+    "..dk.kk.kk.kkd..",
+    "..dkkkkkkkkkkd..",
+    "..dddddddddddd..",
+    "................",
+    "................",
+    "................",
+    "................",
+];
+
+pub fn empty_slot_sprite() -> ItemSprite {
+    ItemSprite {
+        rows: &EMPTY_SLOT,
+        cable: None,
+    }
+}
+
 pub fn sprite_for_item(kind: InventoryItemKind) -> ItemSprite {
     let rows = match kind {
         InventoryItemKind::EsdWristStrap => &ESD,

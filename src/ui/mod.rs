@@ -31,18 +31,36 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
                 .constraints([Constraint::Min(0), Constraint::Length(1)])
                 .areas(frame.area());
             let areas = layout::split(dashboard);
-            rack_view::render(
-                frame,
-                areas.rack,
+            let slot = crate::app::resolve_u_slot(
                 world,
                 rack_id,
                 selected_node_index,
-                &mut app.rack_scroll,
+                app.selected_u_slot,
             );
-            telemetry::render(frame, areas.telemetry, world, rack_id, selected_node_index);
+            let node = world
+                .node_index_in_rack(rack_id, slot)
+                .unwrap_or(usize::MAX);
+            if areas.header.height > 0 {
+                rack_view::render_header(frame, areas.header, world, rack_id, app);
+            } else {
+                app.rack_zoom_in_hitbox = None;
+                app.rack_zoom_out_hitbox = None;
+            }
+            rack_view::render(frame, areas.rack, world, rack_id, selected_node_index, app);
+            telemetry::render(frame, areas.telemetry, world, rack_id, node);
+            if areas.inspect.height >= 3 {
+                rack_view::render_inspect(
+                    frame,
+                    areas.inspect,
+                    world,
+                    rack_id,
+                    selected_node_index,
+                    app,
+                );
+            }
             frame.render_widget(
                 Paragraph::new(
-                    "[↑/↓] Nod [Space] Ström [N] Server [B] Underhåll [U] Ta ut enhet [I] Inventory [F5/F9] [Esc] [Q]",
+                    "[↑/↓/Klick] Välj U [+/-] Zoom [Space] Ström [N] Servervy [B] Underhåll [U] Ta ut [I] Inventory [Esc] Golv",
                 ),
                 footer,
             );
@@ -91,8 +109,10 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
 }
 
 struct DashboardAreas {
+    header: Rect,
     rack: Rect,
     telemetry: Rect,
+    inspect: Rect,
 }
 
 #[cfg(test)]
@@ -254,7 +274,13 @@ mod tests {
         terminal
             .draw(|frame| draw(frame, &world, &mut app))
             .unwrap();
-        app.handle_key(&mut world, key(KeyCode::Up));
+        let last = world.repair_options(RackId(3), 0).len() - 1;
+        for _ in 0..60 {
+            if app.repair_selected == last {
+                break;
+            }
+            app.handle_key(&mut world, key(KeyCode::Up));
+        }
         terminal
             .draw(|frame| draw(frame, &world, &mut app))
             .unwrap();
@@ -295,7 +321,18 @@ mod tests {
         app.handle_key(&mut world, key(KeyCode::Esc));
         assert!(matches!(app.mode, AppMode::Default));
         app.handle_key(&mut world, key(KeyCode::Char('e')));
-        app.handle_key(&mut world, key(KeyCode::Down));
+        for _ in 0..42 {
+            if matches!(
+                app.mode,
+                AppMode::Inspect {
+                    selected_node_index: 1,
+                    ..
+                }
+            ) {
+                break;
+            }
+            app.handle_key(&mut world, key(KeyCode::Down));
+        }
         app.rack_scroll = Some(8);
         app.handle_key(&mut world, key(KeyCode::Char('i')));
         app.handle_key(&mut world, key(KeyCode::Char('i')));
@@ -811,8 +848,8 @@ mod tests {
             .draw(|frame| draw(frame, &world, &mut app))
             .unwrap();
         let panel = screen(&terminal);
-        assert!(panel.contains("U42  [TOR-SW-01]"));
-        assert!(panel.contains("3/4 UP"));
+        assert!(panel.contains("U42 │ [TOR-SW-01]"));
+        assert!(panel.contains("3/4P"));
     }
 
     #[test]
@@ -1002,7 +1039,7 @@ mod tests {
             ..AppState::default()
         };
         world.toggle_server_power(RackId(0), 0);
-        let mut terminal = Terminal::new(TestBackend::new(120, 30)).unwrap();
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
         terminal
             .draw(|frame| draw(frame, &world, &mut app))
             .unwrap();
@@ -1014,6 +1051,8 @@ mod tests {
         terminal
             .draw(|frame| draw(frame, &world, &mut app))
             .unwrap();
-        assert!(screen(&terminal).contains("U01  [BLANKING PANEL]"));
+        assert!(screen(&terminal).contains("U01 │"));
+        assert!(screen(&terminal).contains("BLANKNINGSPANEL"));
+        assert!(screen(&terminal).contains("Blankningspanel (U01)"));
     }
 }

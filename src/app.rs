@@ -35,6 +35,85 @@ pub enum AppMode {
     Inventory,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
+pub enum RackZoomLevel {
+    Overview,
+    #[default]
+    Standard,
+    Detailed,
+}
+
+impl RackZoomLevel {
+    pub fn zoom_in(self) -> Self {
+        match self {
+            Self::Overview => Self::Standard,
+            Self::Standard | Self::Detailed => Self::Detailed,
+        }
+    }
+
+    pub fn zoom_out(self) -> Self {
+        match self {
+            Self::Detailed => Self::Standard,
+            Self::Standard | Self::Overview => Self::Overview,
+        }
+    }
+
+    pub fn cycle(self) -> Self {
+        match self {
+            Self::Overview => Self::Standard,
+            Self::Standard => Self::Detailed,
+            Self::Detailed => Self::Overview,
+        }
+    }
+
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Overview => "ÖVERSIKT",
+            Self::Standard => "STANDARD",
+            Self::Detailed => "DETALJ",
+        }
+    }
+}
+
+pub fn resolve_u_slot(
+    world: &WorldState,
+    rack_id: RackId,
+    node_index: usize,
+    stored: Option<usize>,
+) -> usize {
+    let Some(rack) = world.racks.iter().find(|rack| rack.id == rack_id) else {
+        return 0;
+    };
+    let raw = stored.unwrap_or_else(|| {
+        world
+            .rack_nodes(rack_id)
+            .get(node_index)
+            .and_then(|node| {
+                rack.slots.iter().position(|slot| {
+                    matches!(slot, crate::sim::RackSlot::Occupied {
+                        device_id: crate::sim::DeviceId::Server(id),
+                        is_bottom_u: true,
+                    } if *id == node.id)
+                })
+            })
+            .unwrap_or(rack.slots.len().saturating_sub(1))
+    });
+    rack.normalize_slot(raw)
+}
+
+fn apply_u_slot(
+    world: &WorldState,
+    rack_id: RackId,
+    slot: usize,
+    stored: &mut Option<usize>,
+    node_index: &mut usize,
+) {
+    *stored = Some(slot);
+    if let Some(index) = world.node_index_in_rack(rack_id, slot) {
+        *node_index = index;
+    }
+}
+
 #[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
 pub enum ServerViewSide {
     #[default]
@@ -95,6 +174,11 @@ pub struct AppState {
     pub mode: AppMode,
     pub camera: CameraState,
     pub rack_scroll: Option<usize>,
+    pub selected_u_slot: Option<usize>,
+    pub rack_zoom: RackZoomLevel,
+    pub rack_slot_hitboxes: Vec<(Rect, usize)>,
+    pub rack_zoom_in_hitbox: Option<Rect>,
+    pub rack_zoom_out_hitbox: Option<Rect>,
     pub network: NetworkUi,
     pub server: ServerUi,
     pub repair_selected: usize,
@@ -263,6 +347,7 @@ impl AppState {
                 KeyCode::Char('e' | 'E') => {
                     if let Some(rack_id) = world.interactable_in_front() {
                         self.rack_scroll = None;
+                        self.selected_u_slot = None;
                         self.mode = AppMode::Inspect {
                             rack_id,
                             selected_node_index: 0,
@@ -297,56 +382,50 @@ impl AppState {
                 rack_id,
                 selected_node_index,
             } => {
-                let count = world.rack_nodes(*rack_id).len();
+                let slot =
+                    resolve_u_slot(world, *rack_id, *selected_node_index, self.selected_u_slot);
+                let step = |up: bool, amount: usize| {
+                    world
+                        .racks
+                        .iter()
+                        .find(|rack| rack.id == *rack_id)
+                        .map_or(slot, |rack| rack.step_slot(slot, up, amount))
+                };
+                let moved = match key.code {
+                    KeyCode::Down | KeyCode::Char('j') => Some(step(false, 1)),
+                    KeyCode::Up | KeyCode::Char('k') => Some(step(true, 1)),
+                    KeyCode::PageUp => Some(step(true, 10)),
+                    KeyCode::PageDown => Some(step(false, 10)),
+                    KeyCode::Home => Some(step(true, usize::MAX)),
+                    KeyCode::End => Some(step(false, usize::MAX)),
+                    _ => None,
+                };
+                if let Some(target) = moved {
+                    apply_u_slot(
+                        world,
+                        *rack_id,
+                        target,
+                        &mut self.selected_u_slot,
+                        selected_node_index,
+                    );
+                    return false;
+                }
                 match key.code {
                     KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('e' | 'E') => {
                         self.mode = AppMode::Default;
                     }
-                    KeyCode::Down | KeyCode::Char('j') if count > 0 => {
-                        *selected_node_index = (*selected_node_index + 1) % count;
-                        self.rack_scroll = None;
-                    }
-                    KeyCode::Up | KeyCode::Char('k') if count > 0 => {
-                        *selected_node_index =
-                            selected_node_index.checked_sub(1).unwrap_or(count - 1);
-                        self.rack_scroll = None;
-                    }
-                    KeyCode::PageUp | KeyCode::PageDown | KeyCode::Home | KeyCode::End => {
-                        if let Some(rack) = world.racks.iter().find(|rack| rack.id == *rack_id) {
-                            let selected_id = world
-                                .rack_nodes(*rack_id)
-                                .get(*selected_node_index)
-                                .map(|node| node.id);
-                            let selected_row = selected_id
-                                .and_then(|id| {
-                                    rack.slots.iter().rposition(|slot| {
-                                        matches!(slot, crate::sim::RackSlot::Occupied {
-                                    device_id: crate::sim::DeviceId::Server(other), ..
-                                } if *other == id)
-                                    })
-                                })
-                                .map(|top| rack.slots.len().saturating_sub(top + 1))
-                                .unwrap_or(0);
-                            let current =
-                                self.rack_scroll.unwrap_or(selected_row.saturating_sub(5));
-                            self.rack_scroll = Some(match key.code {
-                                KeyCode::PageUp => current.saturating_sub(8),
-                                KeyCode::PageDown => current.saturating_add(8),
-                                KeyCode::Home => 0,
-                                KeyCode::End => rack.slots.len().saturating_sub(1),
-                                _ => current,
-                            });
+                    KeyCode::Char('+' | '=') => self.rack_zoom = self.rack_zoom.zoom_in(),
+                    KeyCode::Char('-' | '_') => self.rack_zoom = self.rack_zoom.zoom_out(),
+                    KeyCode::Char('z' | 'Z') => self.rack_zoom = self.rack_zoom.cycle(),
+                    KeyCode::Char(' ') => {
+                        if world.node_index_in_rack(*rack_id, slot).is_some() {
+                            world.toggle_server_power(*rack_id, *selected_node_index);
+                        } else {
+                            self.notice = Some("Ingen server är vald.".into());
                         }
                     }
-                    KeyCode::Char(' ') => {
-                        world.toggle_server_power(*rack_id, *selected_node_index);
-                    }
                     KeyCode::Char('n' | 'N') => {
-                        if world
-                            .rack_nodes(*rack_id)
-                            .get(*selected_node_index)
-                            .is_some()
-                        {
+                        if world.node_index_in_rack(*rack_id, slot).is_some() {
                             self.server = ServerUi::default();
                             self.network = NetworkUi::default();
                             self.mode = AppMode::Server {
@@ -366,30 +445,25 @@ impl AppState {
                         self.mode = AppMode::Inventory;
                     }
                     KeyCode::Char('u' | 'U') => {
-                        let device = world
-                            .rack_nodes(*rack_id)
-                            .get(*selected_node_index)
-                            .map(|node| crate::sim::DeviceId::Server(node.id));
-                        let slot = device.and_then(|device| {
-                            world.racks.iter().find(|r| r.id == *rack_id)?.slots.iter().position(
-                                |slot| matches!(slot, crate::sim::RackSlot::Occupied { device_id, .. } if *device_id == device),
-                            )
-                        });
-                        self.notice = Some(match slot {
-                            Some(slot) => match world.unmount_device_from_rack(*rack_id, slot) {
-                                Ok(_) => {
-                                    *selected_node_index = (*selected_node_index)
-                                        .min(world.rack_nodes(*rack_id).len().saturating_sub(1));
-                                    self.rack_scroll = None;
-                                    "Enheten togs ut och ligger i inventariet.".into()
-                                }
-                                Err(error) => error.to_string(),
-                            },
-                            None => "Ingen server är vald.".into(),
+                        self.notice = Some(match world.unmount_device_from_rack(*rack_id, slot) {
+                            Ok(_) => {
+                                *selected_node_index = (*selected_node_index)
+                                    .min(world.rack_nodes(*rack_id).len().saturating_sub(1));
+                                "Enheten togs ut och ligger i inventariet.".into()
+                            }
+                            Err(error) => error.to_string(),
                         });
                     }
                     KeyCode::Char('b' | 'B') => {
-                        self.repair_selected = 0;
+                        self.repair_selected = world
+                            .repair_options(*rack_id, *selected_node_index)
+                            .iter()
+                            .position(|action| {
+                                matches!(action, RepairAction::BlankingPanel(index) if *index == slot)
+                                    || (world.node_index_in_rack(*rack_id, slot).is_none()
+                                        && matches!(action, RepairAction::Device(index) if *index == slot))
+                            })
+                            .unwrap_or(0);
                         self.repair_message.clear();
                         self.repair_confirm = None;
                         self.mode = AppMode::Repair {
@@ -884,7 +958,77 @@ impl AppState {
         };
     }
 
+    fn handle_rack_mouse(
+        &mut self,
+        world: &WorldState,
+        event: MouseEvent,
+        rack_id: RackId,
+        node_index: &mut usize,
+    ) {
+        let contains = |rect: Rect| {
+            event.column >= rect.x
+                && event.column < rect.right()
+                && event.row >= rect.y
+                && event.row < rect.bottom()
+        };
+        match event.kind {
+            MouseEventKind::Down(MouseButton::Left) => {
+                self.notice = None;
+                if self.rack_zoom_in_hitbox.is_some_and(contains) {
+                    self.rack_zoom = self.rack_zoom.zoom_in();
+                } else if self.rack_zoom_out_hitbox.is_some_and(contains) {
+                    self.rack_zoom = self.rack_zoom.zoom_out();
+                } else if let Some((_, slot)) = self
+                    .rack_slot_hitboxes
+                    .iter()
+                    .find(|(rect, _)| contains(*rect))
+                {
+                    let slot = *slot;
+                    apply_u_slot(world, rack_id, slot, &mut self.selected_u_slot, node_index);
+                }
+            }
+            MouseEventKind::ScrollUp | MouseEventKind::ScrollDown => {
+                let up = event.kind == MouseEventKind::ScrollUp;
+                if event.modifiers.contains(KeyModifiers::CONTROL) {
+                    self.rack_zoom = if up {
+                        self.rack_zoom.zoom_in()
+                    } else {
+                        self.rack_zoom.zoom_out()
+                    };
+                } else {
+                    let slot = resolve_u_slot(world, rack_id, *node_index, self.selected_u_slot);
+                    if let Some(rack) = world.racks.iter().find(|rack| rack.id == rack_id) {
+                        let target = rack.step_slot(slot, up, 1);
+                        apply_u_slot(
+                            world,
+                            rack_id,
+                            target,
+                            &mut self.selected_u_slot,
+                            node_index,
+                        );
+                    }
+                }
+            }
+            _ => {}
+        }
+    }
+
     pub fn handle_mouse(&mut self, world: &mut WorldState, event: MouseEvent) {
+        if let AppMode::Inspect {
+            rack_id,
+            mut selected_node_index,
+        } = self.mode
+        {
+            self.handle_rack_mouse(world, event, rack_id, &mut selected_node_index);
+            if let AppMode::Inspect {
+                selected_node_index: stored,
+                ..
+            } = &mut self.mode
+            {
+                *stored = selected_node_index;
+            }
+            return;
+        }
         if matches!(self.mode, AppMode::Inventory) {
             if matches!(
                 event.kind,
@@ -1086,7 +1230,18 @@ mod tests {
                 ..
             }
         ));
-        press(&mut app, &mut world, KeyCode::Down);
+        for _ in 0..42 {
+            if matches!(
+                app.mode,
+                AppMode::Inspect {
+                    selected_node_index: 1,
+                    ..
+                }
+            ) {
+                break;
+            }
+            press(&mut app, &mut world, KeyCode::Down);
+        }
         press(&mut app, &mut world, KeyCode::Char(' '));
         assert!(world.nodes[0].power_state.is_powered());
         assert!(!world.nodes[1].power_state.is_powered());
@@ -1095,6 +1250,76 @@ mod tests {
         assert!(matches!(app.mode, AppMode::Default));
         assert_eq!((world.player.x, world.player.y), (4, 3));
         assert!(press(&mut app, &mut world, KeyCode::Char('q')));
+    }
+
+    #[test]
+    fn rack_marker_visits_empty_slots_and_zoom_and_clicks_work() {
+        let mut world = WorldState::demo();
+        let mut app = AppState::default();
+        press(&mut app, &mut world, KeyCode::Char('e'));
+        press(&mut app, &mut world, KeyCode::Home);
+        press(&mut app, &mut world, KeyCode::Char(' '));
+        assert!(app.notice.is_some() || !world.nodes[0].power_state.is_powered());
+        assert_eq!(app.rack_zoom, RackZoomLevel::Standard);
+        press(&mut app, &mut world, KeyCode::Char('+'));
+        assert_eq!(app.rack_zoom, RackZoomLevel::Detailed);
+        press(&mut app, &mut world, KeyCode::Char('-'));
+        press(&mut app, &mut world, KeyCode::Char('-'));
+        assert_eq!(app.rack_zoom, RackZoomLevel::Overview);
+
+        let mut terminal =
+            ratatui::Terminal::new(ratatui::backend::TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| crate::ui::draw(frame, &world, &mut app))
+            .unwrap();
+        let (rect, slot) = app.rack_slot_hitboxes[5];
+        app.handle_mouse(
+            &mut world,
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: rect.x + 3,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.selected_u_slot, Some(slot));
+        let zoom_in = app.rack_zoom_in_hitbox.expect("zoom button");
+        app.handle_mouse(
+            &mut world,
+            crossterm::event::MouseEvent {
+                kind: crossterm::event::MouseEventKind::Down(crossterm::event::MouseButton::Left),
+                column: zoom_in.x,
+                row: zoom_in.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(app.rack_zoom, RackZoomLevel::Standard);
+    }
+
+    #[test]
+    fn rack_view_renders_on_small_terminals_at_all_zoom_levels() {
+        let world = WorldState::demo();
+        for zoom in [
+            RackZoomLevel::Overview,
+            RackZoomLevel::Standard,
+            RackZoomLevel::Detailed,
+        ] {
+            for (w, h) in [(1, 1), (40, 12), (60, 20)] {
+                let mut app = AppState {
+                    mode: AppMode::Inspect {
+                        rack_id: RackId(0),
+                        selected_node_index: 0,
+                    },
+                    rack_zoom: zoom,
+                    ..AppState::default()
+                };
+                let mut terminal =
+                    ratatui::Terminal::new(ratatui::backend::TestBackend::new(w, h)).unwrap();
+                terminal
+                    .draw(|frame| crate::ui::draw(frame, &world, &mut app))
+                    .unwrap();
+            }
+        }
     }
 
     #[test]

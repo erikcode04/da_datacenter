@@ -128,6 +128,49 @@ pub enum MountDeviceError {
 }
 
 impl Rack {
+    pub fn device_bounds(&self, index: usize) -> Option<(usize, usize)> {
+        let RackSlot::Occupied { device_id, .. } = self.slots.get(index)? else {
+            return None;
+        };
+        let same = |slot: &RackSlot| matches!(slot, RackSlot::Occupied { device_id: other, .. } if other == device_id);
+        let mut low = index;
+        while low > 0 && same(&self.slots[low - 1]) {
+            low -= 1;
+        }
+        let mut high = index;
+        while high + 1 < self.slots.len() && same(&self.slots[high + 1]) {
+            high += 1;
+        }
+        Some((low, high))
+    }
+
+    pub fn normalize_slot(&self, index: usize) -> usize {
+        let index = index.min(self.slots.len().saturating_sub(1));
+        self.device_bounds(index).map_or(index, |(low, _)| low)
+    }
+
+    pub fn step_slot(&self, from: usize, up: bool, amount: usize) -> usize {
+        let mut current = self.normalize_slot(from);
+        for _ in 0..amount {
+            let next = if up {
+                let top = self
+                    .device_bounds(current)
+                    .map_or(current, |(_, high)| high);
+                if top + 1 >= self.slots.len() {
+                    break;
+                }
+                top + 1
+            } else {
+                if current == 0 {
+                    break;
+                }
+                current - 1
+            };
+            current = self.normalize_slot(next);
+        }
+        current
+    }
+
     fn new(id: RackId, label: String, total_u: u8) -> Self {
         Self {
             id,
@@ -561,6 +604,20 @@ impl WorldState {
                     .collect()
             })
             .unwrap_or_default()
+    }
+
+    pub fn node_index_in_rack(&self, rack_id: RackId, slot: usize) -> Option<usize> {
+        let rack = self.racks.iter().find(|rack| rack.id == rack_id)?;
+        let RackSlot::Occupied {
+            device_id: DeviceId::Server(id),
+            ..
+        } = rack.slots.get(slot)?
+        else {
+            return None;
+        };
+        self.rack_nodes(rack_id)
+            .iter()
+            .position(|node| node.id == *id)
     }
 
     pub fn ports(&self) -> impl Iterator<Item = &NetworkPort> {
