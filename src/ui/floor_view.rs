@@ -31,10 +31,6 @@ const WARNING: Color = Color::Rgb(239, 191, 81);
 const ERROR: Color = Color::Rgb(235, 97, 88);
 const CYAN: Color = Color::Rgb(105, 220, 218);
 const LIGHT_BLUE: Color = Color::Rgb(180, 215, 235);
-const RACK_PAD_TILE_8X8: [&str; 8] = [
-    "d......d", ".oooooo.", ".ollllo.", ".olddlo.", ".ol..lo.", ".olddlo.", ".oooooo.", "dooooood",
-];
-
 pub fn render(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut CameraState) {
     let [header, main, footer] = Layout::default()
         .direction(Direction::Vertical)
@@ -141,11 +137,6 @@ fn render_map(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
     let padding_x = width.saturating_sub(map_width) / 2;
     let padding_y = height.saturating_sub(map_height) / 2;
     let target = world.interactable_in_front().is_some() || world.cooling_in_front().is_some();
-    let pad_target = world
-        .player
-        .facing
-        .adjacent(world.player.x, world.player.y)
-        .filter(|&(x, y)| world.floor.tile(x, y) == Some(Tile::RackPad));
     let buffer = frame.buffer_mut();
 
     for sy in 0..height {
@@ -173,9 +164,7 @@ fn render_map(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
                             .set_bg(RACK_BODY);
                     }
                 }
-                if (target && (tx, ty) == (world.player.x, world.player.y))
-                    || pad_target == Some((tx, ty))
-                {
+                if target && (tx, ty) == (world.player.x, world.player.y) {
                     let corner = match (px, py) {
                         (0, 0) => Some('┌'),
                         (7, 0) => Some('┐'),
@@ -233,17 +222,7 @@ fn floor_pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize) -> 
 
 fn pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize, phase: bool) -> Color {
     let tile = world.floor.tile(x, y);
-    let base = if tile == Some(Tile::RackPad) {
-        match RACK_PAD_TILE_8X8[py].as_bytes()[px] {
-            b'd' => Color::Rgb(210, 92, 18),
-            b'o' => Color::Rgb(245, 130, 32),
-            b'l' => Color::Rgb(255, 182, 108),
-            b'g' => Color::Rgb(255, 234, 212),
-            _ => Color::Rgb(255, 255, 255),
-        }
-    } else {
-        floor_pixel(world, x, y, px, py)
-    };
+    let base = floor_pixel(world, x, y, px, py);
     if (x, y) == (world.player.x, world.player.y) {
         let east = [
             "..OYYO..", ".OYYYYO.", ".OSSSOOY", ".OSSKSO.", ".OBVVBO.", ".OBVVBO.", "..OPPO..",
@@ -342,7 +321,7 @@ fn pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize, phase: bo
                 _ => base,
             }
         }
-        Some(Tile::Floor | Tile::RackPad) => base,
+        Some(Tile::Floor) => base,
         None => ERROR,
     }
 }
@@ -434,15 +413,8 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
         .adjacent(world.player.x, world.player.y)
         .and_then(|(x, y)| world.floor.tile(x, y));
     match in_front {
-        Some(Tile::RackPad) => {
-            let pos = world.player.facing.adjacent(world.player.x, world.player.y);
-            lines.push(Line::from("Tom rackyta"));
-            if pos.is_some_and(|(x, y)| !world.floor.has_four_horizontal_neighbors(x, y)) {
-                lines.push(Line::styled(
-                    "För lite vågrätt golv",
-                    Style::default().fg(ERROR),
-                ));
-            } else if world.player_gear.racks_in_inventory == 0 {
+        Some(Tile::Floor) => {
+            if world.player_gear.racks_in_inventory == 0 {
                 lines.push(Line::styled(
                     "Inga rack kvar i lager",
                     Style::default().fg(WARNING),
@@ -546,17 +518,15 @@ mod tests {
     use ratatui::{Terminal, backend::TestBackend};
 
     #[test]
-    fn rack_pad_uses_specified_pixel_colors() {
+    fn former_rack_plot_uses_regular_floor_pixels() {
         let world = WorldState::demo();
-        for (y, row) in RACK_PAD_TILE_8X8.iter().enumerate() {
-            for (x, ch) in row.bytes().enumerate() {
-                let expected = match ch {
-                    b'd' => Color::Rgb(210, 92, 18),
-                    b'o' => Color::Rgb(245, 130, 32),
-                    b'l' => Color::Rgb(255, 182, 108),
-                    _ => Color::Rgb(255, 255, 255),
-                };
-                assert_eq!(pixel(&world, 4, 6, x, y, false), expected);
+        assert_eq!(world.floor.tile(4, 6), Some(Tile::Floor));
+        for y in 0..8 {
+            for x in 0..8 {
+                assert_eq!(
+                    pixel(&world, 4, 6, x, y, false),
+                    floor_pixel(&world, 4, 6, x, y)
+                );
             }
         }
     }

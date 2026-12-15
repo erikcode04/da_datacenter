@@ -1,5 +1,13 @@
 # Projektstatus
 
+## FAS 13: Fri rackplacering
+
+- Rack-plot-modellen borttagen; rack placeras med `P` på valfri tom `Tile::Floor`.
+- `U` återställer platsen till vanlig golvruta och returnerar racket till inventariet.
+- Gångbarhet och situationspanel uppdaterade; väggar, rack, kylenheter och kund-demarc blockerar placering.
+- Äldre sparfiler där plattan serialiserats som `RackPad` laddas som `Tile::Floor`.
+- Tester täcker placering utan fritt utrymme runt racket, blockerade rutor och äldre sparfil.
+
 ## FAS 12: Kund-Demarc och kontrakt
 
 - Kund-demarc på `(1, 4)` implementerad som `Tile::CustomerDemarc`.
@@ -13,5 +21,5 @@
 ## Verifiering
 
 - `cargo fmt --check`: godkänd
-- `cargo test`: 89 tester godkända
+- `cargo test`: 91 tester godkända
 - `cargo check`: godkänd

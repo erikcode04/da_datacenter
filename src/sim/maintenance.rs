@@ -291,7 +291,7 @@ impl PlayerGear {
             RackHardware,
             InventoryItemKind::RackCabinet,
             "[42U] Rackskåp".into(),
-            "Tomt 42U-rack med dubbla PDU:er.\nPlaceras på rackyta med [P] i golvläget.".into(),
+            "Tomt 42U-rack med dubbla PDU:er.\nPlaceras på valfri tom golvruta med [P] i golvläget.".into(),
             u64::from(self.racks_in_inventory),
         );
         for part in &self.spare_parts {

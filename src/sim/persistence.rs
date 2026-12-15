@@ -105,7 +105,7 @@ impl WorldState {
         ensure!(
             matches!(
                 self.floor.tile(self.player.x, self.player.y),
-                Some(Tile::Floor | Tile::RackPad)
+                Some(Tile::Floor)
             ),
             "ogiltig spelarposition"
         );
@@ -189,6 +189,27 @@ mod tests {
     use crate::sim::SparePart;
 
     #[test]
+    fn legacy_rack_pad_tile_loads_as_floor() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("dwarf-rack-legacy-{}-{unique}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("save.json");
+        let world = WorldState::demo();
+        let mut save = serde_json::to_value(&world).unwrap();
+        save["floor"]["tiles"][2 * world.floor.width + 2] = serde_json::json!("RackPad");
+        fs::write(&path, serde_json::to_vec(&save).unwrap()).unwrap();
+
+        let loaded = WorldState::load_from_path(&path).unwrap();
+        assert_eq!(loaded.floor.tile(2, 2), Some(crate::sim::Tile::Floor));
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
     fn moved_devices_survive_save_load() {
         use crate::sim::{PortId, PortKind};
         let unique = SystemTime::now()
@@ -233,14 +254,14 @@ mod tests {
     }
 
     #[test]
-    fn placed_rack_and_standing_on_pad_survive_save_load() {
+    fn placed_rack_and_standing_on_floor_survive_save_load() {
         use crate::sim::{Direction, RackId, Tile};
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
             .unwrap()
             .as_nanos();
         let folder =
-            std::env::temp_dir().join(format!("dwarf-rack-pad-{}-{unique}", std::process::id()));
+            std::env::temp_dir().join(format!("dwarf-rack-floor-{}-{unique}", std::process::id()));
         fs::create_dir(&folder).unwrap();
         let path = folder.join("save.json");
         let mut world = WorldState::demo();
@@ -257,7 +278,7 @@ mod tests {
         let loaded = WorldState::load_from_path(&path).unwrap();
         assert_eq!(id, RackId(3));
         assert_eq!(loaded.floor.tile(4, 6), Some(Tile::Rack(id)));
-        assert_eq!(loaded.floor.tile(9, 6), Some(Tile::RackPad));
+        assert_eq!(loaded.floor.tile(9, 6), Some(Tile::Floor));
         assert_eq!(loaded.player_gear.racks_in_inventory, 2);
         assert_eq!((loaded.player.x, loaded.player.y), (9, 6));
         fs::remove_file(path).unwrap();

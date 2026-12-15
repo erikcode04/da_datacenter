@@ -209,10 +209,14 @@ mod tests {
         assert!(screen(&terminal).contains("Rackskåp"));
         assert!(screen(&terminal).contains("x0"));
         app.handle_key(&mut world, key(KeyCode::Esc));
-        world.floor.tiles[6 * world.floor.width + 7] = crate::sim::Tile::Wall;
-        world.floor.tiles[6 * world.floor.width + 11] = crate::sim::Tile::Wall;
+        world.player_gear.racks_in_inventory = 1;
         app.handle_key(&mut world, key(KeyCode::Char('p')));
-        assert!(app.notice.as_ref().unwrap().contains("fyra sammanhängande"));
+        assert!(app.notice.as_ref().unwrap().contains("placerat"));
+        assert!(matches!(
+            world.floor.tile(9, 6),
+            Some(crate::sim::Tile::Rack(_))
+        ));
+        assert_eq!(world.player_gear.racks_in_inventory, 0);
     }
 
     #[test]
