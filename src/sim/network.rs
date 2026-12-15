@@ -3,6 +3,7 @@ use thiserror::Error;
 
 use std::net::Ipv4Addr;
 
+use super::cables::CableType;
 use super::world::{CableId, DeviceId, SwitchId, WorldState};
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -23,6 +24,39 @@ pub enum SwitchTier {
     LeafToR,
     Spine,
     OobManagement,
+}
+
+#[derive(Serialize, Deserialize, Clone, Debug, PartialEq, Eq)]
+pub enum PortVlanMode {
+    Access(u16),
+    Trunk(Vec<u16>),
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, Error, Serialize, Deserialize)]
+pub enum SwitchVlanError {
+    #[error("VLAN måste vara 1–4094")]
+    InvalidVlan,
+    #[error("VLAN {0} finns redan på switchen")]
+    DuplicateVlan(u16),
+    #[error("VLAN {0} finns inte på switchen")]
+    VlanMissing(u16),
+    #[error("switchen eller porten finns inte")]
+    NotFound,
+}
+
+#[derive(Debug, Clone)]
+pub struct SwitchPortConnectionInfo {
+    pub port_name: String,
+    pub form_factor: PortFormFactor,
+    pub admin_up: bool,
+    pub link_state: LinkState,
+    pub transceiver_model: Option<String>,
+    pub vlan_mode: Option<PortVlanMode>,
+    pub cable_type: Option<CableType>,
+    pub length_meters: Option<f32>,
+    pub contamination: Option<f32>,
+    pub is_neatly_routed: Option<bool>,
+    pub peer_name: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -175,6 +209,8 @@ pub struct NetworkPort {
     pub lacp_group: Option<u8>,
     pub admin_up: bool,
     pub link_state: LinkState,
+    #[serde(default)]
+    pub vlan_mode: Option<PortVlanMode>,
 }
 
 impl NetworkPort {
@@ -199,6 +235,7 @@ impl NetworkPort {
             lacp_group: None,
             admin_up: true,
             link_state: LinkState::DownNoCable,
+            vlan_mode: None,
         }
     }
 }
@@ -234,6 +271,157 @@ pub struct PingResult {
 }
 
 impl WorldState {
+    pub fn add_switch_vlan(
+        &mut self,
+        switch_id: SwitchId,
+        vlan_id: u16,
+    ) -> Result<(), SwitchVlanError> {
+        if !(1..=4094).contains(&vlan_id) {
+            return Err(SwitchVlanError::InvalidVlan);
+        }
+        let switch = self
+            .switches
+            .iter_mut()
+            .find(|switch| switch.id == switch_id)
+            .ok_or(SwitchVlanError::NotFound)?;
+        if switch.vlans.contains(&vlan_id) {
+            return Err(SwitchVlanError::DuplicateVlan(vlan_id));
+        }
+        switch.vlans.push(vlan_id);
+        switch.vlans.sort_unstable();
+        Ok(())
+    }
+
+    pub fn remove_switch_vlan(
+        &mut self,
+        switch_id: SwitchId,
+        vlan_id: u16,
+    ) -> Result<(), SwitchVlanError> {
+        if !(1..=4094).contains(&vlan_id) {
+            return Err(SwitchVlanError::InvalidVlan);
+        }
+        let switch = self
+            .switches
+            .iter_mut()
+            .find(|switch| switch.id == switch_id)
+            .ok_or(SwitchVlanError::NotFound)?;
+        let position = switch
+            .vlans
+            .iter()
+            .position(|vlan| *vlan == vlan_id)
+            .ok_or(SwitchVlanError::VlanMissing(vlan_id))?;
+        switch.vlans.remove(position);
+        for port in &mut switch.ports {
+            match &mut port.vlan_mode {
+                Some(PortVlanMode::Access(access_vlan)) if *access_vlan == vlan_id => {
+                    port.vlan_mode = None;
+                }
+                Some(PortVlanMode::Trunk(vlans)) => vlans.retain(|vlan| *vlan != vlan_id),
+                _ => {}
+            }
+        }
+        Ok(())
+    }
+
+    pub fn set_switch_port_vlan(
+        &mut self,
+        switch_id: SwitchId,
+        port_id: PortId,
+        mode: PortVlanMode,
+    ) -> Result<(), SwitchVlanError> {
+        let vlan_ids: Vec<u16> = match &mode {
+            PortVlanMode::Access(vlan) => vec![*vlan],
+            PortVlanMode::Trunk(vlans) => vlans.clone(),
+        };
+        let switch = self
+            .switches
+            .iter_mut()
+            .find(|switch| switch.id == switch_id)
+            .ok_or(SwitchVlanError::NotFound)?;
+        if vlan_ids.iter().any(|vlan| !switch.vlans.contains(vlan)) {
+            return Err(SwitchVlanError::VlanMissing(
+                vlan_ids
+                    .iter()
+                    .find(|vlan| !switch.vlans.contains(vlan))
+                    .copied()
+                    .unwrap_or(0),
+            ));
+        }
+        let port = switch
+            .ports
+            .iter_mut()
+            .find(|port| port.id == port_id)
+            .ok_or(SwitchVlanError::NotFound)?;
+        port.vlan_mode = Some(mode);
+        Ok(())
+    }
+
+    pub fn switch_port_connection_info(
+        &self,
+        switch_id: SwitchId,
+        port_id: PortId,
+    ) -> Option<SwitchPortConnectionInfo> {
+        let switch = self.switches.iter().find(|switch| switch.id == switch_id)?;
+        let port = switch.ports.iter().find(|port| port.id == port_id)?;
+        let cable = port
+            .connected_cable
+            .and_then(|cable_id| self.cables.iter().find(|cable| cable.id == cable_id));
+        let peer_name = cable.and_then(|cable| {
+            let peer_id = if cable.end_a == port_id {
+                cable.end_b
+            } else {
+                cable.end_a
+            };
+            let peer_port = self.port(peer_id)?;
+            let rack_label = self
+                .racks
+                .iter()
+                .find(|rack| {
+                    rack.slots.iter().any(|slot| match slot {
+                        super::world::RackSlot::Occupied { device_id, .. } => match peer_id.owner {
+                            DeviceId::Server(id) => {
+                                matches!(device_id, DeviceId::Server(peer) if *peer == id)
+                            }
+                            DeviceId::Switch(id) => {
+                                matches!(device_id, DeviceId::Switch(peer) if *peer == id)
+                            }
+                        },
+                        _ => false,
+                    })
+                })
+                .map(|rack| rack.label.as_str())
+                .unwrap_or("RACK ?");
+            let device_name = match peer_id.owner {
+                DeviceId::Server(id) => self
+                    .nodes
+                    .iter()
+                    .find(|node| node.id == id)
+                    .map(|node| node.hostname.as_str())
+                    .unwrap_or("Server"),
+                DeviceId::Switch(id) => self
+                    .switches
+                    .iter()
+                    .find(|switch| switch.id == id)
+                    .map(|switch| switch.hostname.as_str())
+                    .unwrap_or("Switch"),
+            };
+            Some(format!("{rack_label} • {device_name} ({})", peer_port.name))
+        });
+        Some(SwitchPortConnectionInfo {
+            port_name: port.name.clone(),
+            form_factor: port.form_factor,
+            admin_up: port.admin_up,
+            link_state: port.link_state.clone(),
+            transceiver_model: port.transceiver.as_ref().map(|optic| optic.model.clone()),
+            vlan_mode: port.vlan_mode.clone(),
+            cable_type: cable.map(|cable| cable.cable_type),
+            length_meters: cable.map(|cable| cable.length_meters),
+            contamination: cable.map(|cable| cable.contamination),
+            is_neatly_routed: cable.map(|cable| cable.is_neatly_routed),
+            peer_name,
+        })
+    }
+
     pub fn configure_port_ip(&mut self, id: PortId, config: IpConfig) -> Result<(), PingError> {
         let address: Ipv4Addr = config.address.parse().map_err(|_| PingError::InvalidIp)?;
         if config.cidr > 32
@@ -429,6 +617,28 @@ impl WorldState {
                 return Err(PingError::VlanMissing(vlan, item.hostname.clone()));
             }
         }
+        let port_allows_vlan = |switch: &NetworkSwitch, endpoint: PortId, vlan: u16| -> bool {
+            let endpoint_peer = match endpoint.owner {
+                DeviceId::Server(_) => self.linked_peer(endpoint).ok(),
+                DeviceId::Switch(_) => Some(endpoint),
+            };
+            let Some(peer) = endpoint_peer else {
+                return switch.vlans.contains(&vlan);
+            };
+            switch
+                .ports
+                .iter()
+                .find(|port| port.id == peer)
+                .map(|port| match &port.vlan_mode {
+                    Some(PortVlanMode::Access(access)) => *access == vlan,
+                    Some(PortVlanMode::Trunk(vlans)) => vlans.contains(&vlan),
+                    None => switch.vlans.contains(&vlan),
+                })
+                .unwrap_or(switch.vlans.contains(&vlan))
+        };
+        if !port_allows_vlan(left, source, vlan) || !port_allows_vlan(right, target, vlan) {
+            return Err(PingError::VlanMismatch);
+        }
         if a == b {
             return Ok(PingResult {
                 paths: vec![vec![a]],
@@ -453,6 +663,21 @@ impl WorldState {
                     "uplink via {} saknas eller är nere",
                     spine.hostname
                 )));
+                continue;
+            }
+            let uplink_allows_vlan = |leaf: &NetworkSwitch, spine_id: SwitchId| {
+                leaf.ports.iter().any(|port| {
+                    self.linked_peer(port.id)
+                        .is_ok_and(|peer| peer.owner == DeviceId::Switch(spine_id))
+                        && match &port.vlan_mode {
+                            Some(PortVlanMode::Access(access)) => *access == vlan,
+                            Some(PortVlanMode::Trunk(vlans)) => vlans.contains(&vlan),
+                            None => leaf.vlans.contains(&vlan),
+                        }
+                })
+            };
+            if !uplink_allows_vlan(left, spine.id) || !uplink_allows_vlan(right, spine.id) {
+                vlan_error = Some(PingError::VlanMismatch);
                 continue;
             }
             if !spine.vlans.contains(&vlan) {
@@ -493,6 +718,65 @@ mod tests {
             owner: DeviceId::Switch(SwitchId(id)),
             kind: PortKind::Switch(port),
         }
+    }
+
+    #[test]
+    fn switch_vlan_add_remove_and_port_vlan_validation() {
+        let mut world = WorldState::demo();
+        assert!(world.add_switch_vlan(SwitchId(0), 0).is_err());
+        assert!(world.add_switch_vlan(SwitchId(0), 5000).is_err());
+        world.add_switch_vlan(SwitchId(0), 30).unwrap();
+        assert_eq!(world.switches[0].vlans, vec![10, 20, 30]);
+        world
+            .set_switch_port_vlan(SwitchId(0), switch(0, 0), PortVlanMode::Access(30))
+            .unwrap();
+        assert_eq!(
+            world.switches[0].ports[0].vlan_mode,
+            Some(PortVlanMode::Access(30))
+        );
+        world
+            .set_switch_port_vlan(SwitchId(0), switch(0, 2), PortVlanMode::Trunk(vec![10, 20]))
+            .unwrap();
+        assert!(
+            world
+                .set_switch_port_vlan(SwitchId(0), switch(0, 2), PortVlanMode::Trunk(vec![40]),)
+                .is_err()
+        );
+        world.remove_switch_vlan(SwitchId(0), 30).unwrap();
+        assert!(!world.switches[0].vlans.contains(&30));
+        assert_eq!(world.switches[0].ports[0].vlan_mode, None);
+    }
+
+    #[test]
+    fn network_port_deserializes_without_vlan_mode_and_connection_info_is_complete() {
+        let world = WorldState::demo();
+        let mut json =
+            serde_json::to_value(world.port(node(0, PortKind::Nic(0))).unwrap()).unwrap();
+        json.as_object_mut().unwrap().remove("vlan_mode");
+        let port: NetworkPort = serde_json::from_value(json).unwrap();
+        assert_eq!(port.vlan_mode, None);
+
+        let info = world
+            .switch_port_connection_info(SwitchId(0), switch(0, 0))
+            .unwrap();
+        assert_eq!(info.port_name, "sw0");
+        assert!(info.peer_name.as_deref().unwrap().contains("NODE-"));
+        assert!(info.cable_type.is_some());
+        assert!(info.length_meters.is_some());
+    }
+
+    #[test]
+    fn ping_respects_access_vlan_on_server_switch_port() {
+        let mut world = WorldState::demo();
+        let source = node(0, PortKind::Nic(1));
+        let target = node(2, PortKind::Nic(0));
+        world
+            .set_switch_port_vlan(SwitchId(0), switch(0, 0), PortVlanMode::Access(20))
+            .unwrap();
+        assert!(matches!(
+            world.ping(source, target),
+            Err(PingError::VlanMismatch)
+        ));
     }
 
     #[test]

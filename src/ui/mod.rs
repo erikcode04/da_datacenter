@@ -7,6 +7,7 @@ mod network_view;
 mod rack_view;
 mod repair_view;
 mod server_view;
+mod switch_view;
 mod telemetry;
 
 use crate::{
@@ -80,6 +81,14 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
             rack_id,
             selected_node_index,
             &mut app.server,
+        ),
+        AppMode::SwitchInspect { rack_id, switch_id } => switch_view::render(
+            frame,
+            frame.area(),
+            world,
+            rack_id,
+            switch_id,
+            &mut app.switch_inspect,
         ),
         AppMode::Repair {
             rack_id,

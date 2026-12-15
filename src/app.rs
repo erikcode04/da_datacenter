@@ -5,8 +5,8 @@ use ratatui::layout::Rect;
 use std::time::Instant;
 
 use crate::sim::{
-    CableType, CoolingId, Direction, InventoryEntry, InventoryItemKind, IpConfig, PortId, RackId,
-    RepairAction, WorldState,
+    CableType, CoolingId, Direction, InventoryEntry, InventoryItemKind, IpConfig, PortId,
+    PortVlanMode, RackId, RepairAction, SwitchId, WorldState,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -27,6 +27,10 @@ pub enum AppMode {
     Server {
         rack_id: RackId,
         selected_node_index: usize,
+    },
+    SwitchInspect {
+        rack_id: RackId,
+        switch_id: SwitchId,
     },
     Repair {
         rack_id: RackId,
@@ -144,6 +148,34 @@ pub struct ServerUi {
     pub hitboxes: ServerHitboxes,
 }
 
+#[derive(Debug, Default, Clone, Copy, PartialEq, Eq)]
+pub enum SwitchSide {
+    #[default]
+    Front,
+    Rear,
+}
+
+#[derive(Debug, Default)]
+pub struct SwitchHitboxes {
+    pub flip: Option<Rect>,
+    pub add_vlan: Option<Rect>,
+    pub remove_vlan: Option<Rect>,
+    pub vlan_rows: Vec<(usize, Rect)>,
+    pub port_rows: Vec<(usize, Rect)>,
+    pub rear_ports: Vec<(usize, Rect)>,
+}
+
+#[derive(Debug, Default)]
+pub struct SwitchInspectUi {
+    pub side: SwitchSide,
+    pub selected_vlan_idx: usize,
+    pub selected_port_idx: usize,
+    pub vlan_input: Option<String>,
+    pub hovered_port_idx: Option<usize>,
+    pub hitboxes: SwitchHitboxes,
+    pub message: String,
+}
+
 #[derive(Debug)]
 pub struct NetworkUi {
     pub selected: usize,
@@ -153,6 +185,7 @@ pub struct NetworkUi {
     pub message: String,
     pub ip_input: Option<String>,
     pub ping_source: Option<PortId>,
+    pub previous: Option<AppMode>,
 }
 
 impl Default for NetworkUi {
@@ -165,6 +198,7 @@ impl Default for NetworkUi {
             message: String::new(),
             ip_input: None,
             ping_source: None,
+            previous: None,
         }
     }
 }
@@ -181,6 +215,7 @@ pub struct AppState {
     pub rack_zoom_out_hitbox: Option<Rect>,
     pub network: NetworkUi,
     pub server: ServerUi,
+    pub switch_inspect: SwitchInspectUi,
     pub repair_selected: usize,
     pub repair_message: String,
     pub repair_confirm: Option<RepairAction>,
@@ -425,15 +460,33 @@ impl AppState {
                         }
                     }
                     KeyCode::Char('n' | 'N') => {
-                        if world.node_index_in_rack(*rack_id, slot).is_some() {
-                            self.server = ServerUi::default();
-                            self.network = NetworkUi::default();
-                            self.mode = AppMode::Server {
-                                rack_id: *rack_id,
-                                selected_node_index: *selected_node_index,
-                            };
-                        } else {
-                            self.notice = Some("Ingen server är vald.".into());
+                        if let Some(rack) = world.racks.iter().find(|rack| rack.id == *rack_id) {
+                            match rack.slots.get(slot).map(|slot| slot) {
+                                Some(crate::sim::RackSlot::Occupied {
+                                    device_id: crate::sim::DeviceId::Server(_),
+                                    ..
+                                }) => {
+                                    self.server = ServerUi::default();
+                                    self.network = NetworkUi::default();
+                                    self.mode = AppMode::Server {
+                                        rack_id: *rack_id,
+                                        selected_node_index: *selected_node_index,
+                                    };
+                                }
+                                Some(crate::sim::RackSlot::Occupied {
+                                    device_id: crate::sim::DeviceId::Switch(switch_id),
+                                    ..
+                                }) => {
+                                    self.switch_inspect = SwitchInspectUi::default();
+                                    self.mode = AppMode::SwitchInspect {
+                                        rack_id: *rack_id,
+                                        switch_id: *switch_id,
+                                    };
+                                }
+                                _ => {
+                                    self.notice = Some("Ingen server eller switch är vald.".into())
+                                }
+                            }
                         }
                     }
                     KeyCode::Char('i' | 'I') => {
@@ -580,6 +633,263 @@ impl AppState {
                     _ => {}
                 }
             }
+            AppMode::SwitchInspect { rack_id, switch_id } => {
+                let rack_id = *rack_id;
+                let switch_id = *switch_id;
+                if let Some(input) = self.switch_inspect.vlan_input.as_mut() {
+                    match key.code {
+                        KeyCode::Esc => {
+                            self.switch_inspect.vlan_input = None;
+                            self.switch_inspect.message = "VLAN-inmatning avbruten.".into();
+                        }
+                        KeyCode::Backspace => {
+                            input.pop();
+                        }
+                        KeyCode::Enter => {
+                            let result = input
+                                .parse::<u16>()
+                                .map_err(|_| "Ogiltigt VLAN-ID".to_string())
+                                .and_then(|vlan| {
+                                    world
+                                        .add_switch_vlan(switch_id, vlan)
+                                        .map_err(|error| error.to_string())
+                                });
+                            self.switch_inspect.message = match result {
+                                Ok(()) => "VLAN tillagt.".into(),
+                                Err(error) => error,
+                            };
+                            self.switch_inspect.vlan_input = None;
+                        }
+                        KeyCode::Char(c) if c.is_ascii_digit() => input.push(c),
+                        _ => {}
+                    }
+                    return false;
+                }
+                match key.code {
+                    KeyCode::Esc | KeyCode::Backspace => {
+                        self.switch_inspect.hitboxes = SwitchHitboxes::default();
+                        self.mode = AppMode::Inspect {
+                            rack_id,
+                            selected_node_index: 0,
+                        };
+                    }
+                    KeyCode::Tab => {
+                        self.switch_inspect.side = match self.switch_inspect.side {
+                            SwitchSide::Front => SwitchSide::Rear,
+                            SwitchSide::Rear => SwitchSide::Front,
+                        };
+                    }
+                    KeyCode::Left | KeyCode::Up => {
+                        if let Some(switch) =
+                            world.switches.iter().find(|switch| switch.id == switch_id)
+                        {
+                            if self.switch_inspect.side == SwitchSide::Front {
+                                self.switch_inspect.selected_vlan_idx = self
+                                    .switch_inspect
+                                    .selected_vlan_idx
+                                    .checked_sub(1)
+                                    .unwrap_or(switch.vlans.len().saturating_sub(1));
+                            } else {
+                                self.switch_inspect.selected_port_idx = self
+                                    .switch_inspect
+                                    .selected_port_idx
+                                    .checked_sub(1)
+                                    .unwrap_or(switch.ports.len().saturating_sub(1));
+                            }
+                        }
+                    }
+                    KeyCode::Right | KeyCode::Down => {
+                        if let Some(switch) =
+                            world.switches.iter().find(|switch| switch.id == switch_id)
+                        {
+                            if self.switch_inspect.side == SwitchSide::Front {
+                                if !switch.vlans.is_empty() {
+                                    self.switch_inspect.selected_vlan_idx =
+                                        (self.switch_inspect.selected_vlan_idx + 1)
+                                            % switch.vlans.len();
+                                }
+                                self.switch_inspect.selected_port_idx =
+                                    (self.switch_inspect.selected_port_idx + 1)
+                                        .min(switch.ports.len().saturating_sub(1));
+                            } else if !switch.ports.is_empty() {
+                                self.switch_inspect.selected_port_idx =
+                                    (self.switch_inspect.selected_port_idx + 1)
+                                        % switch.ports.len();
+                            }
+                        }
+                    }
+                    KeyCode::Char('a' | 'A' | 'i' | 'I')
+                        if self.switch_inspect.side == SwitchSide::Front =>
+                    {
+                        self.switch_inspect.vlan_input = Some(String::new());
+                    }
+                    KeyCode::Delete | KeyCode::Char('d' | 'D')
+                        if self.switch_inspect.side == SwitchSide::Front =>
+                    {
+                        if let Some(switch) =
+                            world.switches.iter().find(|switch| switch.id == switch_id)
+                        {
+                            if let Some(vlan) = switch
+                                .vlans
+                                .get(self.switch_inspect.selected_vlan_idx)
+                                .copied()
+                            {
+                                self.switch_inspect.message =
+                                    match world.remove_switch_vlan(switch_id, vlan) {
+                                        Ok(()) => format!("VLAN {vlan} borttaget."),
+                                        Err(error) => error.to_string(),
+                                    };
+                            }
+                        }
+                    }
+                    KeyCode::Char('m' | 'M') if self.switch_inspect.side == SwitchSide::Front => {
+                        if let Some(switch) =
+                            world.switches.iter().find(|switch| switch.id == switch_id)
+                        {
+                            if let Some(port) =
+                                switch.ports.get(self.switch_inspect.selected_port_idx)
+                            {
+                                let current = port.vlan_mode.clone();
+                                let mode = match current {
+                                    Some(PortVlanMode::Access(_)) => {
+                                        PortVlanMode::Trunk(switch.vlans.clone())
+                                    }
+                                    _ => PortVlanMode::Access(
+                                        switch.vlans.get(0).copied().unwrap_or(10),
+                                    ),
+                                };
+                                self.switch_inspect.message =
+                                    match world.set_switch_port_vlan(switch_id, port.id, mode) {
+                                        Ok(()) => "Portens VLAN-läge växlades.".into(),
+                                        Err(error) => error.to_string(),
+                                    };
+                            }
+                        }
+                    }
+                    KeyCode::Enter if self.switch_inspect.side == SwitchSide::Front => {
+                        if let Some(switch) =
+                            world.switches.iter().find(|switch| switch.id == switch_id)
+                        {
+                            if let Some(port) =
+                                switch.ports.get(self.switch_inspect.selected_port_idx)
+                            {
+                                let mode = match &port.vlan_mode {
+                                    Some(PortVlanMode::Access(vlan)) => {
+                                        if let Some(index) =
+                                            switch.vlans.iter().position(|item| item == vlan)
+                                        {
+                                            let next = (index + 1) % switch.vlans.len().max(1);
+                                            PortVlanMode::Access(
+                                                switch.vlans.get(next).copied().unwrap_or(*vlan),
+                                            )
+                                        } else {
+                                            PortVlanMode::Access(
+                                                switch.vlans.get(0).copied().unwrap_or(10),
+                                            )
+                                        }
+                                    }
+                                    Some(PortVlanMode::Trunk(vlans)) => {
+                                        if let Some(vlan) = switch
+                                            .vlans
+                                            .get(self.switch_inspect.selected_vlan_idx)
+                                            .copied()
+                                        {
+                                            let mut next = vlans.clone();
+                                            if let Some(index) =
+                                                next.iter().position(|item| *item == vlan)
+                                            {
+                                                next.remove(index);
+                                            } else {
+                                                next.push(vlan);
+                                                next.sort_unstable();
+                                            }
+                                            PortVlanMode::Trunk(next)
+                                        } else {
+                                            PortVlanMode::Trunk(vlans.clone())
+                                        }
+                                    }
+                                    None => PortVlanMode::Access(
+                                        switch.vlans.get(0).copied().unwrap_or(10),
+                                    ),
+                                };
+                                self.switch_inspect.message =
+                                    match world.set_switch_port_vlan(switch_id, port.id, mode) {
+                                        Ok(()) => "Portens VLAN tilldelning ändrades.".into(),
+                                        Err(error) => error.to_string(),
+                                    };
+                            }
+                        }
+                    }
+                    KeyCode::Enter if self.switch_inspect.side == SwitchSide::Rear => {
+                        if let Some(switch) =
+                            world.switches.iter().find(|switch| switch.id == switch_id)
+                        {
+                            if let Some(port) =
+                                switch.ports.get(self.switch_inspect.selected_port_idx)
+                            {
+                                self.network = NetworkUi::default();
+                                self.network.previous =
+                                    Some(AppMode::SwitchInspect { rack_id, switch_id });
+                                self.network.selected = world
+                                    .ports()
+                                    .position(|item| item.id == port.id)
+                                    .unwrap_or(0);
+                                self.network.source = Some(port.id);
+                                self.network.message = "Välj andra änden och tryck Enter.".into();
+                                self.mode = AppMode::Network {
+                                    rack_id,
+                                    selected_node_index: 0,
+                                };
+                            }
+                        }
+                    }
+                    KeyCode::Char('l' | 'L') if self.switch_inspect.side == SwitchSide::Rear => {
+                        self.network = NetworkUi::default();
+                        self.network.previous = Some(AppMode::SwitchInspect { rack_id, switch_id });
+                        self.mode = AppMode::Network {
+                            rack_id,
+                            selected_node_index: 0,
+                        };
+                    }
+                    KeyCode::Char('p' | 'P') if self.switch_inspect.side == SwitchSide::Rear => {
+                        if let Some(switch) =
+                            world.switches.iter().find(|switch| switch.id == switch_id)
+                        {
+                            if let Some(port) =
+                                switch.ports.get(self.switch_inspect.selected_port_idx)
+                            {
+                                self.network = NetworkUi::default();
+                                self.network.previous =
+                                    Some(AppMode::SwitchInspect { rack_id, switch_id });
+                                self.network.ping_source = Some(port.id);
+                                self.network.selected = world
+                                    .ports()
+                                    .position(|item| item.id == port.id)
+                                    .unwrap_or(0);
+                                self.network.message = "Välj målport och tryck P.".into();
+                                self.mode = AppMode::Network {
+                                    rack_id,
+                                    selected_node_index: 0,
+                                };
+                            }
+                        }
+                    }
+                    code if self.switch_inspect.side == SwitchSide::Rear => {
+                        if let Some(switch) =
+                            world.switches.iter().find(|switch| switch.id == switch_id)
+                        {
+                            if let Some(port) =
+                                switch.ports.get(self.switch_inspect.selected_port_idx)
+                            {
+                                if let Some(message) = port_action(world, port.id, code) {
+                                    self.switch_inspect.message = message;
+                                }
+                            }
+                        }
+                    }
+                    _ => {}
+                }
+            }
             AppMode::Network {
                 rack_id,
                 selected_node_index,
@@ -590,10 +900,10 @@ impl AppState {
                     KeyCode::Esc | KeyCode::Backspace => {
                         self.network.source = None;
                         self.network.ping_source = None;
-                        self.mode = AppMode::Server {
+                        self.mode = self.network.previous.take().unwrap_or(AppMode::Server {
                             rack_id: *rack_id,
                             selected_node_index: *selected_node_index,
-                        };
+                        });
                     }
                     KeyCode::Down | KeyCode::Char('j') if !ports.is_empty() => {
                         self.network.selected = (self.network.selected + 1) % ports.len()
@@ -1041,6 +1351,89 @@ impl AppState {
                         && event.row < rect.bottom()
                 }) {
                     self.inventory_selected = *index;
+                }
+            }
+            return;
+        }
+        if matches!(self.mode, AppMode::SwitchInspect { .. }) {
+            let contains = |rect: Rect| {
+                event.column >= rect.x
+                    && event.column < rect.right()
+                    && event.row >= rect.y
+                    && event.row < rect.bottom()
+            };
+            if matches!(event.kind, MouseEventKind::Moved) {
+                self.switch_inspect.hovered_port_idx = self
+                    .switch_inspect
+                    .hitboxes
+                    .rear_ports
+                    .iter()
+                    .find(|(_, rect)| contains(*rect))
+                    .map(|(index, _)| *index);
+                return;
+            }
+            if event.kind == MouseEventKind::Down(MouseButton::Left) {
+                if self.switch_inspect.hitboxes.flip.is_some_and(contains) {
+                    self.switch_inspect.side = match self.switch_inspect.side {
+                        SwitchSide::Front => SwitchSide::Rear,
+                        SwitchSide::Rear => SwitchSide::Front,
+                    };
+                } else if self.switch_inspect.side == SwitchSide::Front
+                    && self.switch_inspect.hitboxes.add_vlan.is_some_and(contains)
+                {
+                    self.switch_inspect.vlan_input = Some(String::new());
+                } else if self.switch_inspect.side == SwitchSide::Front
+                    && self
+                        .switch_inspect
+                        .hitboxes
+                        .remove_vlan
+                        .is_some_and(contains)
+                {
+                    if let AppMode::SwitchInspect { switch_id, .. } = self.mode {
+                        if let Some(switch) =
+                            world.switches.iter().find(|switch| switch.id == switch_id)
+                        {
+                            if let Some(vlan) = switch
+                                .vlans
+                                .get(self.switch_inspect.selected_vlan_idx)
+                                .copied()
+                            {
+                                self.switch_inspect.message =
+                                    match world.remove_switch_vlan(switch_id, vlan) {
+                                        Ok(()) => format!("VLAN {vlan} borttaget."),
+                                        Err(error) => error.to_string(),
+                                    };
+                            }
+                        }
+                    }
+                } else if self.switch_inspect.side == SwitchSide::Front
+                    && let Some((index, _)) = self
+                        .switch_inspect
+                        .hitboxes
+                        .vlan_rows
+                        .iter()
+                        .find(|(_, rect)| contains(*rect))
+                {
+                    self.switch_inspect.selected_vlan_idx = *index;
+                } else if self.switch_inspect.side == SwitchSide::Front
+                    && let Some((index, _)) = self
+                        .switch_inspect
+                        .hitboxes
+                        .port_rows
+                        .iter()
+                        .find(|(_, rect)| contains(*rect))
+                {
+                    self.switch_inspect.selected_port_idx = *index;
+                } else if self.switch_inspect.side == SwitchSide::Rear
+                    && let Some((index, _)) = self
+                        .switch_inspect
+                        .hitboxes
+                        .rear_ports
+                        .iter()
+                        .find(|(_, rect)| contains(*rect))
+                {
+                    self.switch_inspect.selected_port_idx = *index;
+                    self.switch_inspect.hovered_port_idx = Some(*index);
                 }
             }
             return;

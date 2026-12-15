@@ -13,9 +13,9 @@ pub use maintenance::{
 };
 pub use network::{
     IpConfig, LinkError, LinkState, NetworkPort, NetworkSwitch, PortFormFactor, PortId, PortKind,
-    SwitchTier,
+    PortVlanMode, SwitchTier,
 };
 pub use thermal::{
     CoolingId, CoolingType, CoolingUnit, SHUTDOWN_TEMP_C, ThermalGrid, WARNING_TEMP_C,
 };
-pub use world::{DeviceId, PowerState, RackId, RackSlot, ServerNode, WorldState};
+pub use world::{DeviceId, PowerState, RackId, RackSlot, ServerNode, SwitchId, WorldState};

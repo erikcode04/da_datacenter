@@ -5,7 +5,7 @@ use super::thermal::{self, SHUTDOWN_TEMP_C, THROTTLE_TEMP_C, WARNING_TEMP_C};
 use super::{
     Cable, CableError, CableType, CoolingId, CoolingType, CoolingUnit, Direction, FloorMap,
     IpConfig, LinkError, LinkState, NetworkPort, NetworkSwitch, PlayerGear, PlayerState,
-    PortFormFactor, PortId, PortKind, SwitchTier, ThermalGrid, Tile,
+    PortFormFactor, PortId, PortKind, PortVlanMode, SwitchTier, ThermalGrid, Tile,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -481,7 +481,7 @@ impl WorldState {
                 )
                 .expect("demo servers fit in their racks");
         }
-        let switches = vec![
+        let mut switches = vec![
             NetworkSwitch::demo(SwitchId(0), SwitchTier::LeafToR, "TOR-SW-01".into(), 4),
             NetworkSwitch::demo(SwitchId(1), SwitchTier::LeafToR, "TOR-SW-02".into(), 4),
             NetworkSwitch::demo(SwitchId(2), SwitchTier::LeafToR, "TOR-SW-03".into(), 4),
@@ -494,6 +494,28 @@ impl WorldState {
                 4,
             ),
         ];
+        for switch in &mut switches {
+            if switch.tier == SwitchTier::OobManagement {
+                switch.vlans = vec![99];
+                for port in &mut switch.ports {
+                    port.vlan_mode = Some(PortVlanMode::Access(99));
+                }
+            } else if switch.tier == SwitchTier::LeafToR {
+                switch.vlans = vec![10, 20];
+                for (index, port) in switch.ports.iter_mut().enumerate() {
+                    port.vlan_mode = if index < 2 {
+                        Some(PortVlanMode::Access(10))
+                    } else {
+                        Some(PortVlanMode::Trunk(vec![10, 20]))
+                    };
+                }
+            } else {
+                switch.vlans = vec![10, 20];
+                for port in &mut switch.ports {
+                    port.vlan_mode = Some(PortVlanMode::Trunk(vec![10, 20]));
+                }
+            }
+        }
         for (rack, switch, u) in [
             (0, 0, 42),
             (1, 1, 42),
