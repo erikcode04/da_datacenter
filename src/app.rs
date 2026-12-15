@@ -32,6 +32,7 @@ pub enum AppMode {
         rack_id: RackId,
         switch_id: SwitchId,
     },
+    CustomerInspect,
     Repair {
         rack_id: RackId,
         selected_node_index: usize,
@@ -204,6 +205,12 @@ impl Default for NetworkUi {
 }
 
 #[derive(Debug, Default)]
+pub struct CustomerUi {
+    pub contract_idx: usize,
+    pub message: String,
+}
+
+#[derive(Debug, Default)]
 pub struct AppState {
     pub mode: AppMode,
     pub camera: CameraState,
@@ -216,6 +223,7 @@ pub struct AppState {
     pub network: NetworkUi,
     pub server: ServerUi,
     pub switch_inspect: SwitchInspectUi,
+    pub customer: CustomerUi,
     pub repair_selected: usize,
     pub repair_message: String,
     pub repair_confirm: Option<RepairAction>,
@@ -380,7 +388,10 @@ impl AppState {
                 KeyCode::Left | KeyCode::Char('a' | 'A') => world.try_move_player(Direction::West),
                 KeyCode::Right | KeyCode::Char('d' | 'D') => world.try_move_player(Direction::East),
                 KeyCode::Char('e' | 'E') => {
-                    if let Some(rack_id) = world.interactable_in_front() {
+                    if world.customer_demarc_in_front() {
+                        self.customer = CustomerUi::default();
+                        self.mode = AppMode::CustomerInspect;
+                    } else if let Some(rack_id) = world.interactable_in_front() {
                         self.rack_scroll = None;
                         self.selected_u_slot = None;
                         self.mode = AppMode::Inspect {
@@ -890,6 +901,54 @@ impl AppState {
                     _ => {}
                 }
             }
+            AppMode::CustomerInspect => match key.code {
+                KeyCode::Esc | KeyCode::Char('e' | 'E') => {
+                    self.mode = AppMode::Default;
+                }
+                KeyCode::Up | KeyCode::Char('w' | 'W') if !world.contracts.is_empty() => {
+                    self.customer.contract_idx = self
+                        .customer
+                        .contract_idx
+                        .checked_sub(1)
+                        .unwrap_or(world.contracts.len() - 1);
+                }
+                KeyCode::Down | KeyCode::Char('s' | 'S') if !world.contracts.is_empty() => {
+                    self.customer.contract_idx =
+                        (self.customer.contract_idx + 1) % world.contracts.len();
+                }
+                KeyCode::Char(' ') | KeyCode::Char('t' | 'T') => {
+                    if let Some(contract) = world.contracts.get_mut(self.customer.contract_idx) {
+                        if !world.nodes.is_empty() {
+                            let current = contract
+                                .assigned_node
+                                .and_then(|id| world.nodes.iter().position(|node| node.id == id))
+                                .unwrap_or(usize::MAX);
+                            let next = (current + 1) % world.nodes.len();
+                            let node = &world.nodes[next];
+                            contract.assigned_node = Some(node.id);
+                            contract.status = crate::sim::ContractStatus::PendingServer;
+                            self.customer.message = format!("Tilldelad {}.", node.hostname);
+                        }
+                    }
+                }
+                KeyCode::Enter | KeyCode::Char('n' | 'N') => {
+                    if let Some(demarc) = &world.customer_demarc {
+                        self.network = NetworkUi::default();
+                        self.network.previous = Some(AppMode::CustomerInspect);
+                        self.network.source = Some(demarc.port.id);
+                        self.network.selected = world
+                            .ports()
+                            .position(|port| port.id == demarc.port.id)
+                            .unwrap_or(0);
+                        self.network.message = "Välj switch-/serverport och tryck Enter.".into();
+                        self.mode = AppMode::Network {
+                            rack_id: RackId(0),
+                            selected_node_index: 0,
+                        };
+                    }
+                }
+                _ => {}
+            },
             AppMode::Network {
                 rack_id,
                 selected_node_index,

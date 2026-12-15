@@ -11,6 +11,7 @@ pub enum PortKind {
     Bmc,
     Nic(u16),
     Switch(u16),
+    Customer(u16),
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -385,6 +386,7 @@ impl WorldState {
                             DeviceId::Switch(id) => {
                                 matches!(device_id, DeviceId::Switch(peer) if *peer == id)
                             }
+                            DeviceId::Customer(_) => false,
                         },
                         _ => false,
                     })
@@ -404,6 +406,7 @@ impl WorldState {
                     .find(|switch| switch.id == id)
                     .map(|switch| switch.hostname.as_str())
                     .unwrap_or("Switch"),
+                DeviceId::Customer(_) => "Kunddemarc",
             };
             Some(format!("{rack_label} • {device_name} ({})", peer_port.name))
         });
@@ -573,9 +576,13 @@ impl WorldState {
         let endpoint_switch = |id: PortId| -> Result<Option<SwitchId>, PingError> {
             match id.owner {
                 DeviceId::Switch(sid) => Ok(Some(sid)),
+                DeviceId::Customer(_) => match self.linked_peer(id)?.owner {
+                    DeviceId::Switch(sid) => Ok(Some(sid)),
+                    DeviceId::Server(_) | DeviceId::Customer(_) => Ok(None),
+                },
                 DeviceId::Server(_) => match self.linked_peer(id)?.owner {
                     DeviceId::Switch(sid) => Ok(Some(sid)),
-                    DeviceId::Server(_) => Ok(None),
+                    DeviceId::Server(_) | DeviceId::Customer(_) => Ok(None),
                 },
             }
         };
@@ -608,6 +615,7 @@ impl WorldState {
             DeviceId::Server(_) if id.kind == PortKind::Bmc => SwitchTier::OobManagement,
             DeviceId::Server(_) => SwitchTier::LeafToR,
             DeviceId::Switch(_) => SwitchTier::OobManagement,
+            DeviceId::Customer(_) => SwitchTier::LeafToR,
         };
         if left.tier != expected(source) || right.tier != expected(target) {
             return Err(PingError::Isolated);
@@ -621,6 +629,7 @@ impl WorldState {
             let endpoint_peer = match endpoint.owner {
                 DeviceId::Server(_) => self.linked_peer(endpoint).ok(),
                 DeviceId::Switch(_) => Some(endpoint),
+                DeviceId::Customer(_) => self.linked_peer(endpoint).ok(),
             };
             let Some(peer) = endpoint_peer else {
                 return switch.vlans.contains(&vlan);

@@ -255,6 +255,10 @@ fn build_rows(
                 ),
                 None => (String::new(), vec![Span::raw("Okänd switch")]),
             },
+            RackSlot::Occupied {
+                device_id: DeviceId::Customer(_),
+                ..
+            } => (String::new(), vec![Span::raw("Kunddemarc")]),
         };
         let detailed = zoom == RackZoomLevel::Detailed;
         if detailed {

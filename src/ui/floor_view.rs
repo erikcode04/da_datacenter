@@ -318,6 +318,30 @@ fn pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize, phase: bo
                 _ => base,
             }
         }
+        Some(Tile::CustomerDemarc) => {
+            let led = world
+                .contracts
+                .first()
+                .map(|contract| match contract.status {
+                    crate::sim::ContractStatus::Active => GOOD,
+                    crate::sim::ContractStatus::PendingLink
+                    | crate::sim::ContractStatus::PendingServer => WARNING,
+                    crate::sim::ContractStatus::Breached(_) => ERROR,
+                })
+                .unwrap_or(ERROR);
+            let rows = [
+                ".OOOOOO.", "OBBBBBBO", "OBFLLLBO", "OBLCCLBO", "OBLCCLBO", "OBLLLLBO", ".OOOOOO.",
+                "..L..L..",
+            ];
+            match rows[py].as_bytes()[px] {
+                b'O' => OUTLINE,
+                b'B' => WALL,
+                b'F' => led,
+                b'C' => CYAN,
+                b'L' => LIGHT_BLUE,
+                _ => base,
+            }
+        }
         Some(Tile::Floor | Tile::RackPad) => base,
         None => ERROR,
     }
@@ -377,6 +401,11 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
         Line::from("OMRÅDESSTATUS"),
         Line::from(format!("Rumstemp: {:.1}°C", world.thermal.room_temp_c)),
         Line::from(format!("Total effekt: {total_power:.2} kW")),
+        Line::from(format!(
+            "Saldo: {:.2} kr | Netto/tick: {:+.2}",
+            world.balance,
+            world.last_revenue_per_tick - world.last_power_cost_per_tick
+        )),
         Line::from(
             world
                 .thermal
@@ -486,6 +515,13 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
             } else {
                 lines.push(Line::from("Okänd kylenhet"));
             }
+        }
+        Some(Tile::CustomerDemarc) => {
+            lines.push(Line::from("KUND-DEMARC (1,4)"));
+            lines.push(Line::styled(
+                "[E] Inspektera kund & kontrakt",
+                Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+            ));
         }
         _ => lines.push(Line::from("Inget objekt")),
     }

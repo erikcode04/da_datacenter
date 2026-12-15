@@ -12,10 +12,12 @@ pub use maintenance::{
     InventoryEntry, InventoryItemKind, ItemCategory, PlayerGear, RepairAction, SparePart,
 };
 pub use network::{
-    IpConfig, LinkError, LinkState, NetworkPort, NetworkSwitch, PortFormFactor, PortId, PortKind,
-    PortVlanMode, SwitchTier,
+    FiberMode, IpConfig, LinkError, LinkState, NetworkPort, NetworkSwitch, PortFormFactor, PortId,
+    PortKind, PortVlanMode, SwitchTier, Transceiver,
 };
 pub use thermal::{
     CoolingId, CoolingType, CoolingUnit, SHUTDOWN_TEMP_C, ThermalGrid, WARNING_TEMP_C,
 };
-pub use world::{DeviceId, PowerState, RackId, RackSlot, ServerNode, SwitchId, WorldState};
+pub use world::{
+    ContractStatus, DeviceId, PowerState, RackId, RackSlot, ServerNode, SwitchId, WorldState,
+};

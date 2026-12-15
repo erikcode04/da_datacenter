@@ -1,4 +1,5 @@
 mod cooling_view;
+mod customer_view;
 mod floor_view;
 mod inventory_view;
 pub mod item_sprites;
@@ -90,6 +91,9 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
             switch_id,
             &mut app.switch_inspect,
         ),
+        AppMode::CustomerInspect => {
+            customer_view::render(frame, frame.area(), world, &app.customer);
+        }
         AppMode::Repair {
             rack_id,
             selected_node_index,

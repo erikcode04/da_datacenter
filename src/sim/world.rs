@@ -3,9 +3,9 @@ use thiserror::Error;
 
 use super::thermal::{self, SHUTDOWN_TEMP_C, THROTTLE_TEMP_C, WARNING_TEMP_C};
 use super::{
-    Cable, CableError, CableType, CoolingId, CoolingType, CoolingUnit, Direction, FloorMap,
-    IpConfig, LinkError, LinkState, NetworkPort, NetworkSwitch, PlayerGear, PlayerState,
-    PortFormFactor, PortId, PortKind, PortVlanMode, SwitchTier, ThermalGrid, Tile,
+    Cable, CableError, CableType, CoolingId, CoolingType, CoolingUnit, Direction, FiberMode,
+    FloorMap, IpConfig, LinkError, LinkState, NetworkPort, NetworkSwitch, PlayerGear, PlayerState,
+    PortFormFactor, PortId, PortKind, PortVlanMode, SwitchTier, ThermalGrid, Tile, Transceiver,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -21,6 +21,7 @@ pub struct SwitchId(pub usize);
 pub enum DeviceId {
     Server(NodeId),
     Switch(SwitchId),
+    Customer(u32),
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -392,6 +393,35 @@ impl ServerNode {
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomerDemarc {
+    pub label: String,
+    pub grid_pos: (u16, u16),
+    pub port: NetworkPort,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub enum ContractStatus {
+    PendingLink,
+    PendingServer,
+    Active,
+    Breached(String),
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
+pub struct CustomerContract {
+    pub id: u32,
+    pub customer_name: String,
+    pub required_role: ServerRole,
+    pub min_ram_gb: u32,
+    pub min_storage_gb: u32,
+    pub required_vlan: u16,
+    pub target_cpu_load_pct: f32,
+    pub payout_per_tick: f64,
+    pub assigned_node: Option<NodeId>,
+    pub status: ContractStatus,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize)]
 pub struct WorldState {
     pub tick: u64,
     pub floor: FloorMap,
@@ -404,6 +434,16 @@ pub struct WorldState {
     pub next_cable_id: usize,
     pub cooling_units: Vec<CoolingUnit>,
     pub thermal: ThermalGrid,
+    #[serde(default)]
+    pub balance: f64,
+    #[serde(default)]
+    pub last_revenue_per_tick: f64,
+    #[serde(default)]
+    pub last_power_cost_per_tick: f64,
+    #[serde(default)]
+    pub customer_demarc: Option<CustomerDemarc>,
+    #[serde(default)]
+    pub contracts: Vec<CustomerContract>,
 }
 
 impl WorldState {
@@ -427,6 +467,7 @@ impl WorldState {
         ] {
             tiles[y * width + x] = tile;
         }
+        tiles[4 * width + 1] = Tile::CustomerDemarc;
         for y in [2, 6, 10] {
             for start_x in [2, 8, 14] {
                 for x in start_x..start_x + 4 {
@@ -552,7 +593,50 @@ impl WorldState {
                 CoolingUnit::demo(CoolingId(1), CoolingType::CracCompressor),
             ],
             thermal: ThermalGrid::default(),
+            balance: 10_000.0,
+            last_revenue_per_tick: 0.0,
+            last_power_cost_per_tick: 0.0,
+            customer_demarc: None,
+            contracts: vec![],
         };
+        let mut customer_port = NetworkPort::demo(
+            PortId {
+                owner: DeviceId::Customer(1),
+                kind: PortKind::Customer(0),
+            },
+            "cust0",
+            PortFormFactor::Sfp28,
+        );
+        customer_port.transceiver = Some(Transceiver {
+            model: "25G-SR".into(),
+            media_support: FiberMode::MultiMode,
+            wavelength_nm: 850,
+            tx_power_dbm: -1.5,
+            speed_gbps: 25,
+        });
+        customer_port.ip_config = Some(IpConfig {
+            address: "10.0.0.100".into(),
+            cidr: 24,
+            gateway: None,
+            vlan: Some(10),
+        });
+        world.customer_demarc = Some(CustomerDemarc {
+            label: "CUST-DEMARC-01".into(),
+            grid_pos: (1, 4),
+            port: customer_port,
+        });
+        world.contracts = vec![CustomerContract {
+            id: 1,
+            customer_name: "Nordic Compute AB".into(),
+            required_role: ServerRole::Compute,
+            min_ram_gb: 64,
+            min_storage_gb: 1000,
+            required_vlan: 10,
+            target_cpu_load_pct: 35.0,
+            payout_per_tick: 12.5,
+            assigned_node: Some(NodeId(0)),
+            status: ContractStatus::PendingLink,
+        }];
         let first = PortId {
             owner: DeviceId::Server(NodeId(0)),
             kind: PortKind::Nic(0),
@@ -643,10 +727,12 @@ impl WorldState {
     }
 
     pub fn ports(&self) -> impl Iterator<Item = &NetworkPort> {
+        let customers = self.customer_demarc.iter().map(|demarc| &demarc.port);
         self.nodes
             .iter()
             .flat_map(|node| std::iter::once(&node.bmc.oob_port).chain(node.nics.iter()))
             .chain(self.switches.iter().flat_map(|switch| switch.ports.iter()))
+            .chain(customers)
     }
 
     pub fn port(&self, id: PortId) -> Option<&NetworkPort> {
@@ -654,6 +740,11 @@ impl WorldState {
     }
 
     pub(super) fn port_mut(&mut self, id: PortId) -> Option<&mut NetworkPort> {
+        if let Some(demarc) = &mut self.customer_demarc {
+            if demarc.port.id == id {
+                return Some(&mut demarc.port);
+            }
+        }
         self.nodes
             .iter_mut()
             .flat_map(|node| std::iter::once(&mut node.bmc.oob_port).chain(node.nics.iter_mut()))
@@ -665,7 +756,10 @@ impl WorldState {
             .find(|port| port.id == id)
     }
 
-    fn device_location(&self, id: DeviceId) -> Option<(RackId, usize, usize, usize)> {
+    fn device_location(&self, id: DeviceId) -> Option<(Option<RackId>, usize, usize, usize)> {
+        if let DeviceId::Customer(_) = id {
+            return Some((None, 42, 1, 4));
+        }
         let (rack, u) = self.racks.iter().find_map(|rack| {
             rack.slots
                 .iter()
@@ -684,11 +778,25 @@ impl WorldState {
             .tiles
             .iter()
             .position(|tile| *tile == Tile::Rack(rack.id))?;
-        Some((rack.id, u, pos % self.floor.width, pos / self.floor.width))
+        Some((
+            Some(rack.id),
+            u,
+            pos % self.floor.width,
+            pos / self.floor.width,
+        ))
     }
 
     pub(super) fn port_powered(&self, id: PortId) -> bool {
+        if let DeviceId::Customer(_) = id.owner {
+            return self
+                .customer_demarc
+                .as_ref()
+                .is_some_and(|demarc| demarc.port.admin_up);
+        }
         let Some((rack_id, _, _, _)) = self.device_location(id.owner) else {
+            return false;
+        };
+        let Some(rack_id) = rack_id else {
             return false;
         };
         let Some(rack) = self.racks.iter().find(|rack| rack.id == rack_id) else {
@@ -709,6 +817,7 @@ impl WorldState {
                 self.switches.iter().any(|switch| switch.id == switch_id)
                     && (rack.pdu_a.active || rack.pdu_b.active)
             }
+            DeviceId::Customer(_) => false,
         }
     }
 
@@ -720,14 +829,23 @@ impl WorldState {
                 .iter()
                 .find(|switch| switch.id == sid)
                 .map(|switch| (Some(switch.tier), id.kind)),
+            DeviceId::Customer(_) => Some((None, id.kind)),
         };
         let (a_tier, a_kind) = endpoint(a).ok_or(CableError::PortNotFound)?;
         let (b_tier, b_kind) = endpoint(b).ok_or(CableError::PortNotFound)?;
         let valid = match (a_tier, b_tier) {
+            (None, None) if matches!(a_kind, PortKind::Customer(_)) => {
+                matches!(b_kind, PortKind::Nic(_) | PortKind::Switch(_))
+            }
+            (None, None) if matches!(b_kind, PortKind::Customer(_)) => {
+                matches!(a_kind, PortKind::Nic(_) | PortKind::Switch(_))
+            }
             (None, None) => matches!(
                 (a_kind, b_kind),
                 (PortKind::Bmc, PortKind::Bmc) | (PortKind::Nic(_), PortKind::Nic(_))
             ),
+            (Some(SwitchTier::LeafToR), None) if matches!(b_kind, PortKind::Customer(_)) => true,
+            (None, Some(SwitchTier::LeafToR)) if matches!(a_kind, PortKind::Customer(_)) => true,
             (Some(SwitchTier::LeafToR), None) => matches!(b_kind, PortKind::Nic(_)),
             (None, Some(SwitchTier::LeafToR)) => matches!(a_kind, PortKind::Nic(_)),
             (Some(SwitchTier::OobManagement), None) => b_kind == PortKind::Bmc,
@@ -773,7 +891,7 @@ impl WorldState {
             cable_type,
             connector,
             length,
-            rack_a == rack_b,
+            rack_a.is_some() && rack_a == rack_b,
             port_a,
             port_b,
         )?;
@@ -939,9 +1057,9 @@ impl WorldState {
             .map(|cable| {
                 (
                     self.device_location(cable.end_a.owner)
-                        .map(|location| location.0),
+                        .and_then(|location| location.0),
                     self.device_location(cable.end_b.owner)
-                        .map(|location| location.0),
+                        .and_then(|location| location.0),
                 )
             })
             .collect();
@@ -956,6 +1074,15 @@ impl WorldState {
     }
 
     pub fn update_network(&mut self) {
+        if let Some(demarc) = &mut self.customer_demarc {
+            demarc.port.link_state = if !demarc.port.admin_up {
+                LinkState::DownAdmin
+            } else if demarc.port.connected_cable.is_some() {
+                LinkState::DownMismatch(LinkError::BrokenConnection)
+            } else {
+                LinkState::DownNoCable
+            };
+        }
         for node in &mut self.nodes {
             for port in std::iter::once(&mut node.bmc.oob_port).chain(node.nics.iter_mut()) {
                 port.link_state = if !port.admin_up {
@@ -1089,6 +1216,106 @@ impl WorldState {
             node.log(self.tick, "INFO: POST started");
         }
         self.update_network();
+    }
+
+    fn update_customer_contracts(&mut self) {
+        let demarc_port = self
+            .customer_demarc
+            .as_ref()
+            .map(|demarc| demarc.port.clone());
+        let Some(demarc_port) = demarc_port else {
+            return;
+        };
+        let reachability: Vec<(u32, bool)> = self
+            .contracts
+            .iter()
+            .filter_map(|contract| {
+                let node_id = contract.assigned_node?;
+                let node = self.nodes.iter().find(|node| node.id == node_id)?;
+                let reachable = node.nics.iter().any(|nic| {
+                    nic.ip_config
+                        .as_ref()
+                        .is_some_and(|ip| ip.vlan == Some(contract.required_vlan))
+                        && self.ping(demarc_port.id, nic.id).is_ok()
+                });
+                Some((contract.id, reachable))
+            })
+            .collect();
+        self.last_revenue_per_tick = 0.0;
+        for contract in &mut self.contracts {
+            if !matches!(demarc_port.link_state, LinkState::Up { .. }) {
+                contract.status = if matches!(contract.status, ContractStatus::Active) {
+                    ContractStatus::Breached("Kabel eller kundlänk borta".into())
+                } else {
+                    ContractStatus::PendingLink
+                };
+                continue;
+            }
+            let Some(node_id) = contract.assigned_node else {
+                contract.status = ContractStatus::PendingServer;
+                continue;
+            };
+            let Some(node) = self.nodes.iter().find(|node| node.id == node_id) else {
+                contract.status = ContractStatus::Breached("Tilldelad server saknas".into());
+                continue;
+            };
+            if node.power_state == PowerState::ThermalShutdown {
+                contract.status = ContractStatus::Breached("ThermalShutdown".into());
+                continue;
+            }
+            if node.power_state != PowerState::Running {
+                contract.status = ContractStatus::Breached("Servern har ingen ström".into());
+                continue;
+            }
+            if node.role != contract.required_role {
+                contract.status = ContractStatus::Breached("Fel serverroll".into());
+                continue;
+            }
+            let ram_gb = node
+                .dimm_slots
+                .iter()
+                .filter_map(|module| module.as_ref())
+                .map(|module| module.capacity_gb)
+                .sum::<u32>();
+            let storage_gb = node
+                .storage_bays
+                .iter()
+                .filter_map(|drive| drive.as_ref())
+                .map(|drive| drive.capacity_gb)
+                .sum::<u32>();
+            if ram_gb < contract.min_ram_gb || storage_gb < contract.min_storage_gb {
+                contract.status =
+                    ContractStatus::Breached("Otillräckligt RAM eller lagring".into());
+                continue;
+            }
+            let reachable = reachability
+                .iter()
+                .find(|(id, _)| *id == contract.id)
+                .is_some_and(|(_, reachable)| *reachable);
+            if !reachable {
+                contract.status = ContractStatus::Breached("Fel VLAN eller ingen nåbar väg".into());
+                continue;
+            }
+            contract.status = ContractStatus::Active;
+            self.last_revenue_per_tick += contract.payout_per_tick;
+        }
+        for contract in &self.contracts {
+            if contract.status == ContractStatus::Active {
+                if let Some(node_id) = contract.assigned_node {
+                    if let Some(node) = self.nodes.iter_mut().find(|node| node.id == node_id) {
+                        node.cpu_load =
+                            (node.cpu_load + contract.target_cpu_load_pct).clamp(0.0, 100.0);
+                        node.power_w = 100.0 + node.cpu_load * 2.4;
+                    }
+                }
+            }
+        }
+    }
+
+    fn update_customer_economy(&mut self) {
+        let total_kw = self.thermal.it_power_kw + self.thermal.cooling_power_kw;
+        self.last_power_cost_per_tick = f64::from(total_kw) * 2.5 / 3600.0;
+        self.balance += self.last_revenue_per_tick - self.last_power_cost_per_tick;
     }
 
     pub fn tick(&mut self) {
@@ -1257,6 +1484,8 @@ impl WorldState {
         self.thermal
             .update(&mut self.cooling_units, &mut self.racks);
         self.update_network();
+        self.update_customer_contracts();
+        self.update_customer_economy();
     }
 
     pub fn try_move_player(&mut self, direction: Direction) {
@@ -1306,6 +1535,14 @@ impl WorldState {
         }
     }
 
+    pub fn customer_demarc_in_front(&self) -> bool {
+        self.player
+            .facing
+            .adjacent(self.player.x, self.player.y)
+            .and_then(|(x, y)| self.floor.tile(x, y))
+            == Some(Tile::CustomerDemarc)
+    }
+
     pub fn pickup_rack_in_front(&mut self) -> Result<(String, usize), PickupRackError> {
         let (x, y) = self
             .player
@@ -1331,7 +1568,7 @@ impl WorldState {
         if self.cables.iter().any(|cable| {
             [cable.end_a, cable.end_b].iter().any(|port| {
                 self.device_location(port.owner)
-                    .is_some_and(|location| location.0 == id)
+                    .is_some_and(|location| location.0 == Some(id))
             })
         }) {
             return Err(PickupRackError::ConnectedCable);
@@ -1414,6 +1651,7 @@ impl WorldState {
                 .iter()
                 .find(|switch| switch.id == id)
                 .map(|switch| switch.hostname.clone()),
+            DeviceId::Customer(_) => Some("Kunddemarc".into()),
         }
         .ok_or(UnmountError::MissingDevice)?;
         let connected = self.device_connected_ports(device);
@@ -1459,6 +1697,7 @@ impl WorldState {
                     self.player_gear.loose_switches.push(switch);
                 }
             }
+            DeviceId::Customer(_) => {}
         }
         self.update_network();
         Ok(device)
@@ -1483,11 +1722,13 @@ impl WorldState {
                 .iter()
                 .find(|switch| switch.id == id)
                 .map(|_| 1),
+            DeviceId::Customer(_) => None,
         }
         .ok_or(MountDeviceError::NotInInventory)?;
         let duplicate = match device {
             DeviceId::Server(id) => self.nodes.iter().any(|node| node.id == id),
             DeviceId::Switch(id) => self.switches.iter().any(|switch| switch.id == id),
+            DeviceId::Customer(_) => false,
         };
         if duplicate {
             return Err(MountDeviceError::DuplicateDevice);
@@ -1522,6 +1763,7 @@ impl WorldState {
                 let switch = self.player_gear.loose_switches.remove(index);
                 self.switches.push(switch);
             }
+            DeviceId::Customer(_) => {}
         }
         self.update_network();
         Ok(())
@@ -1539,6 +1781,42 @@ impl WorldState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn customer_demarc_tile_contract_cables_and_economy() {
+        let mut world = WorldState::demo();
+        assert_eq!(world.floor.tile(1, 4), Some(Tile::CustomerDemarc));
+        let cust = world.customer_demarc.as_ref().unwrap().port.id;
+        let leaf_port = PortId {
+            owner: DeviceId::Switch(SwitchId(0)),
+            kind: PortKind::Switch(1),
+        };
+        assert!(
+            world
+                .connect_ports(cust, leaf_port, CableType::DacTwinax, true)
+                .is_err()
+        );
+        world
+            .connect_ports(cust, leaf_port, CableType::MmfOm4, true)
+            .unwrap();
+        assert!(matches!(
+            world.port(cust).unwrap().link_state,
+            LinkState::Up { .. }
+        ));
+        world.tick();
+        assert_eq!(world.contracts[0].status, ContractStatus::Active);
+        assert!(world.last_revenue_per_tick > 0.0);
+        let balance_before = world.balance;
+        world.tick();
+        assert!(world.balance < balance_before + world.last_revenue_per_tick);
+
+        world.disconnect_port(cust).unwrap();
+        world.tick();
+        assert!(matches!(
+            world.contracts[0].status,
+            ContractStatus::Breached(_) | ContractStatus::PendingLink
+        ));
+    }
 
     #[test]
     fn mount_loose_server_and_switch_and_reject_bad_positions() {

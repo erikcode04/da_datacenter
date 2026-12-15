@@ -141,6 +141,7 @@ impl WorldState {
                         match device_id {
                             DeviceId::Server(id) => node_ids.contains(id),
                             DeviceId::Switch(id) => switch_ids.contains(id),
+                            DeviceId::Customer(_) => false,
                         },
                         "rack innehåller okänd enhet"
                     );

@@ -44,6 +44,7 @@ pub enum Tile {
     Wall,
     Rack(RackId),
     CracUnit(CoolingId),
+    CustomerDemarc,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]

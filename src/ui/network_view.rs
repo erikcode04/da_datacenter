@@ -36,6 +36,7 @@ pub fn render(frame: &mut Frame, area: Rect, world: &WorldState, ui: &NetworkUi)
                     .iter()
                     .find(|switch| switch.id == id)
                     .map(|switch| switch.hostname.as_str()),
+                crate::sim::DeviceId::Customer(_) => Some("KUND-DEMARC"),
             }
             .unwrap_or("OKÄND");
             let text = format!(

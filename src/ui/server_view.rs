@@ -488,6 +488,7 @@ fn render_rear(
                         .iter()
                         .find(|switch| switch.id == id)
                         .map(|switch| switch.hostname.as_str()),
+                    DeviceId::Customer(_) => Some("Kunddemarc"),
                 }
             })
             .unwrap_or("-");
