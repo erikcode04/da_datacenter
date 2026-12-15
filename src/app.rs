@@ -211,6 +211,20 @@ pub struct CustomerUi {
 }
 
 #[derive(Debug, Default)]
+pub struct RackPlaceModeState {
+    pub active: bool,
+    pub selected_item_index: usize,
+    pub scroll_offset: usize,
+    pub anim_phase_ms: u64,
+    pub message: String,
+    pub mount_button: Option<Rect>,
+    pub place_item_rows: Vec<(usize, Rect)>,
+    pub place_out_button: Option<Rect>,
+    pub place_cancel_button: Option<Rect>,
+    pub place_list_rect: Option<Rect>,
+}
+
+#[derive(Debug, Default)]
 pub struct AppState {
     pub mode: AppMode,
     pub camera: CameraState,
@@ -224,6 +238,7 @@ pub struct AppState {
     pub server: ServerUi,
     pub switch_inspect: SwitchInspectUi,
     pub customer: CustomerUi,
+    pub rack_place: RackPlaceModeState,
     pub repair_selected: usize,
     pub repair_message: String,
     pub repair_confirm: Option<RepairAction>,
@@ -246,6 +261,91 @@ pub struct CameraState {
 }
 
 impl AppState {
+    fn start_rack_place_mode(&mut self, world: &WorldState) {
+        self.rack_place.active = true;
+        self.rack_place.selected_item_index = 0;
+        self.rack_place.scroll_offset = 0;
+        self.rack_place.message = if world.available_rack_items().is_empty() {
+            "Inga fler enheter i inventariet.".into()
+        } else {
+            String::new()
+        };
+        self.notice = None;
+    }
+
+    fn cancel_rack_place_mode(&mut self) {
+        self.rack_place = RackPlaceModeState::default();
+    }
+
+    fn place_selected_rack_item(
+        &mut self,
+        world: &mut WorldState,
+        rack_id: RackId,
+        selected_slot: usize,
+    ) {
+        let items = world.available_rack_items();
+        let Some(item) = items.get(self.rack_place.selected_item_index).cloned() else {
+            self.rack_place.message = "Inga fler enheter i inventariet.".into();
+            return;
+        };
+        let Ok(bottom_u) = u8::try_from(selected_slot + 1) else {
+            self.rack_place.message = "Får ej plats: ogiltig U-plats.".into();
+            return;
+        };
+        match world.can_mount_at(rack_id, bottom_u, item.u_height) {
+            Ok(()) => match world.mount_device_in_rack(rack_id, item.device_id, bottom_u) {
+                Ok(()) => {
+                    self.rack_place.message = format!("{} monterad på U{bottom_u:02}.", item.name);
+                    let remaining = world.available_rack_items();
+                    if remaining.is_empty() {
+                        self.rack_place.selected_item_index = 0;
+                        self.rack_place.message =
+                            "Enheten monterad. Inga fler enheter i inventariet.".into();
+                    } else {
+                        self.rack_place.selected_item_index =
+                            self.rack_place.selected_item_index.min(remaining.len() - 1);
+                        let rack = world.racks.iter().find(|rack| rack.id == rack_id);
+                        let above = selected_slot.saturating_add(usize::from(item.u_height));
+                        let next = rack.and_then(|rack| {
+                            (above..rack.slots.len())
+                                .find(|slot| {
+                                    u8::try_from(slot + 1).is_ok_and(|base| {
+                                        world
+                                            .can_mount_at(
+                                                rack_id,
+                                                base,
+                                                remaining[self.rack_place.selected_item_index]
+                                                    .u_height,
+                                            )
+                                            .is_ok()
+                                    })
+                                })
+                                .or_else(|| {
+                                    (0..selected_slot).rev().find(|slot| {
+                                        u8::try_from(slot + 1).is_ok_and(|base| {
+                                            world
+                                                .can_mount_at(
+                                                    rack_id,
+                                                    base,
+                                                    remaining[self.rack_place.selected_item_index]
+                                                        .u_height,
+                                                )
+                                                .is_ok()
+                                        })
+                                    })
+                                })
+                        });
+                        if let Some(slot) = next {
+                            self.selected_u_slot = Some(slot);
+                        }
+                    }
+                }
+                Err(error) => self.rack_place.message = format!("Får ej plats: {error}"),
+            },
+            Err(error) => self.rack_place.message = format!("Får ej plats: {error}"),
+        }
+    }
+
     pub fn handle_key(&mut self, world: &mut WorldState, key: KeyEvent) -> bool {
         if key.kind == KeyEventKind::Release {
             return false;
@@ -430,6 +530,56 @@ impl AppState {
             } => {
                 let slot =
                     resolve_u_slot(world, *rack_id, *selected_node_index, self.selected_u_slot);
+                if self.rack_place.active {
+                    let rack_id = *rack_id;
+                    let amount = match key.code {
+                        KeyCode::PageUp | KeyCode::PageDown => 10,
+                        KeyCode::Home | KeyCode::End => usize::MAX,
+                        _ => 1,
+                    };
+                    let move_up = match key.code {
+                        KeyCode::PageUp | KeyCode::Home | KeyCode::Char('w' | 'W') => Some(true),
+                        KeyCode::PageDown | KeyCode::End | KeyCode::Char('s' | 'S') => Some(false),
+                        KeyCode::Up if key.modifiers.contains(KeyModifiers::SHIFT) => Some(true),
+                        KeyCode::Down if key.modifiers.contains(KeyModifiers::SHIFT) => Some(false),
+                        _ => None,
+                    };
+                    if let Some(up) = move_up {
+                        if let Some(rack) = world.racks.iter().find(|rack| rack.id == rack_id) {
+                            let target = rack.step_slot(slot, up, amount);
+                            self.selected_u_slot = Some(target);
+                            *selected_node_index = world
+                                .node_index_in_rack(rack_id, target)
+                                .unwrap_or(*selected_node_index);
+                        }
+                        return false;
+                    }
+                    match key.code {
+                        KeyCode::Esc | KeyCode::Backspace => {
+                            self.rack_place = RackPlaceModeState::default()
+                        }
+                        KeyCode::Enter => self.place_selected_rack_item(world, rack_id, slot),
+                        KeyCode::Up | KeyCode::Char('k')
+                            if !world.available_rack_items().is_empty() =>
+                        {
+                            let count = world.available_rack_items().len();
+                            self.rack_place.selected_item_index = self
+                                .rack_place
+                                .selected_item_index
+                                .checked_sub(1)
+                                .unwrap_or(count - 1);
+                        }
+                        KeyCode::Down | KeyCode::Char('j')
+                            if !world.available_rack_items().is_empty() =>
+                        {
+                            let count = world.available_rack_items().len();
+                            self.rack_place.selected_item_index =
+                                (self.rack_place.selected_item_index + 1) % count;
+                        }
+                        _ => {}
+                    }
+                    return false;
+                }
                 let step = |up: bool, amount: usize| {
                     world
                         .racks
@@ -458,6 +608,7 @@ impl AppState {
                 }
                 match key.code {
                     KeyCode::Esc | KeyCode::Backspace | KeyCode::Char('e' | 'E') => {
+                        self.rack_place = RackPlaceModeState::default();
                         self.mode = AppMode::Default;
                     }
                     KeyCode::Char('+' | '=') => self.rack_zoom = self.rack_zoom.zoom_in(),
@@ -477,6 +628,7 @@ impl AppState {
                                     device_id: crate::sim::DeviceId::Server(_),
                                     ..
                                 }) => {
+                                    self.rack_place = RackPlaceModeState::default();
                                     self.server = ServerUi::default();
                                     self.network = NetworkUi::default();
                                     self.mode = AppMode::Server {
@@ -488,6 +640,7 @@ impl AppState {
                                     device_id: crate::sim::DeviceId::Switch(switch_id),
                                     ..
                                 }) => {
+                                    self.rack_place = RackPlaceModeState::default();
                                     self.switch_inspect = SwitchInspectUi::default();
                                     self.mode = AppMode::SwitchInspect {
                                         rack_id: *rack_id,
@@ -501,6 +654,7 @@ impl AppState {
                         }
                     }
                     KeyCode::Char('i' | 'I') => {
+                        self.rack_place = RackPlaceModeState::default();
                         self.inventory_previous = Some(AppMode::Inspect {
                             rack_id: *rack_id,
                             selected_node_index: *selected_node_index,
@@ -519,6 +673,7 @@ impl AppState {
                         });
                     }
                     KeyCode::Char('b' | 'B') => {
+                        self.rack_place = RackPlaceModeState::default();
                         self.repair_selected = world
                             .repair_options(*rack_id, *selected_node_index)
                             .iter()
@@ -534,6 +689,20 @@ impl AppState {
                             rack_id: *rack_id,
                             selected_node_index: *selected_node_index,
                         };
+                    }
+                    KeyCode::Char('m' | 'M') => {
+                        if matches!(
+                            world
+                                .racks
+                                .iter()
+                                .find(|rack| rack.id == *rack_id)
+                                .and_then(|rack| rack.slots.get(slot)),
+                            Some(crate::sim::RackSlot::Empty)
+                        ) {
+                            self.start_rack_place_mode(world);
+                        } else {
+                            self.notice = Some("Välj en tom U-plats för montering.".into());
+                        }
                     }
                     _ => {}
                 }
@@ -1329,7 +1498,7 @@ impl AppState {
 
     fn handle_rack_mouse(
         &mut self,
-        world: &WorldState,
+        world: &mut WorldState,
         event: MouseEvent,
         rack_id: RackId,
         node_index: &mut usize,
@@ -1343,7 +1512,30 @@ impl AppState {
         match event.kind {
             MouseEventKind::Down(MouseButton::Left) => {
                 self.notice = None;
-                if self.rack_zoom_in_hitbox.is_some_and(contains) {
+                if self.rack_place.active {
+                    if self.rack_place.place_out_button.is_some_and(contains) {
+                        let slot =
+                            resolve_u_slot(world, rack_id, *node_index, self.selected_u_slot);
+                        self.place_selected_rack_item(world, rack_id, slot);
+                    } else if self.rack_place.place_cancel_button.is_some_and(contains) {
+                        self.cancel_rack_place_mode();
+                    } else if let Some((index, _)) = self
+                        .rack_place
+                        .place_item_rows
+                        .iter()
+                        .find(|(_, rect)| contains(*rect))
+                    {
+                        self.rack_place.selected_item_index = *index;
+                    } else if let Some((_, slot)) = self
+                        .rack_slot_hitboxes
+                        .iter()
+                        .find(|(rect, _)| contains(*rect))
+                    {
+                        apply_u_slot(world, rack_id, *slot, &mut self.selected_u_slot, node_index);
+                    }
+                } else if self.rack_place.mount_button.is_some_and(contains) {
+                    self.start_rack_place_mode(world);
+                } else if self.rack_zoom_in_hitbox.is_some_and(contains) {
                     self.rack_zoom = self.rack_zoom.zoom_in();
                 } else if self.rack_zoom_out_hitbox.is_some_and(contains) {
                     self.rack_zoom = self.rack_zoom.zoom_out();
@@ -1365,6 +1557,22 @@ impl AppState {
                         self.rack_zoom.zoom_out()
                     };
                 } else {
+                    let in_list = self.rack_place.active
+                        && self.rack_place.place_list_rect.is_some_and(contains);
+                    if in_list {
+                        let count = world.available_rack_items().len();
+                        if count > 0 {
+                            self.rack_place.selected_item_index = if up {
+                                self.rack_place
+                                    .selected_item_index
+                                    .checked_sub(1)
+                                    .unwrap_or(count - 1)
+                            } else {
+                                (self.rack_place.selected_item_index + 1) % count
+                            };
+                        }
+                        return;
+                    }
                     let slot = resolve_u_slot(world, rack_id, *node_index, self.selected_u_slot);
                     if let Some(rack) = world.racks.iter().find(|rack| rack.id == rack_id) {
                         let target = rack.step_slot(slot, up, 1);
@@ -1746,6 +1954,104 @@ mod tests {
             },
         );
         assert_eq!(app.rack_zoom, RackZoomLevel::Standard);
+    }
+
+    #[test]
+    fn place_mode_mounts_in_batches_and_cancel_preserves_world() {
+        let mut world = WorldState::demo();
+        let mut app = AppState {
+            mode: AppMode::Inspect {
+                rack_id: RackId(1),
+                selected_node_index: 0,
+            },
+            selected_u_slot: Some(0),
+            ..AppState::default()
+        };
+        let initial_count = world.available_rack_items().len();
+        let rack_occupancy_before = world.racks[1]
+            .slots
+            .iter()
+            .map(|slot| !matches!(slot, crate::sim::RackSlot::Empty))
+            .collect::<Vec<_>>();
+        assert!(initial_count >= 2);
+
+        press(&mut app, &mut world, KeyCode::Char('m'));
+        assert!(app.rack_place.active);
+        press(&mut app, &mut world, KeyCode::Esc);
+        assert!(!app.rack_place.active);
+        assert_eq!(world.available_rack_items().len(), initial_count);
+        assert_eq!(
+            world.racks[1]
+                .slots
+                .iter()
+                .map(|slot| !matches!(slot, crate::sim::RackSlot::Empty))
+                .collect::<Vec<_>>(),
+            rack_occupancy_before
+        );
+
+        press(&mut app, &mut world, KeyCode::Char('m'));
+        press(&mut app, &mut world, KeyCode::Enter);
+        assert!(app.rack_place.active);
+        assert_eq!(world.available_rack_items().len(), initial_count - 1);
+        assert!(matches!(
+            world.racks[1].slots[0],
+            crate::sim::RackSlot::Occupied {
+                is_bottom_u: true,
+                ..
+            }
+        ));
+
+        press(&mut app, &mut world, KeyCode::Enter);
+        assert_eq!(world.available_rack_items().len(), initial_count - 2);
+        assert!(app.rack_place.active);
+
+        let loose_before_cancel = world.available_rack_items().len();
+        let mounted_before_cancel = world.nodes.len() + world.switches.len();
+        press(&mut app, &mut world, KeyCode::Esc);
+        assert!(!app.rack_place.active);
+        assert_eq!(world.available_rack_items().len(), loose_before_cancel);
+        assert_eq!(
+            world.nodes.len() + world.switches.len(),
+            mounted_before_cancel
+        );
+    }
+
+    #[test]
+    fn place_mode_renders_controls_and_preview_at_large_and_small_sizes() {
+        let world = WorldState::demo();
+        for (width, height) in [(120, 40), (40, 12), (1, 1)] {
+            let mut app = AppState {
+                mode: AppMode::Inspect {
+                    rack_id: RackId(1),
+                    selected_node_index: 0,
+                },
+                selected_u_slot: Some(0),
+                rack_place: RackPlaceModeState {
+                    active: true,
+                    ..RackPlaceModeState::default()
+                },
+                ..AppState::default()
+            };
+            let mut terminal =
+                ratatui::Terminal::new(ratatui::backend::TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| crate::ui::draw(frame, &world, &mut app))
+                .unwrap();
+            if width == 120 {
+                let buffer = terminal.backend().buffer();
+                let screen = (0..buffer.area.height)
+                    .map(|y| {
+                        (0..buffer.area.width)
+                            .map(|x| buffer[(x, y)].symbol())
+                            .collect::<String>()
+                    })
+                    .collect::<Vec<_>>()
+                    .join("\n");
+                assert!(screen.contains("Place out"));
+                assert!(screen.contains("Cancel"));
+                assert!(screen.contains("[PREVIEW]"));
+            }
+        }
     }
 
     #[test]

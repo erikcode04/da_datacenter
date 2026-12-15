@@ -61,9 +61,11 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
                 );
             }
             frame.render_widget(
-                Paragraph::new(
-                    "[↑/↓/Klick] Välj U [+/-] Zoom [Space] Ström [N] Servervy [B] Underhåll [U] Ta ut [I] Inventory [Esc] Golv",
-                ),
+                Paragraph::new(if app.rack_place.active {
+                    "[↑/↓, K/J] Välj enhet [Shift+↑/↓, PgUp/PgDn, Home/End] Flytta U [Enter] Place out [Esc] Cancel"
+                } else {
+                    "[↑/↓/Klick] Välj U [+/-] Zoom [M] Montera [Space] Ström [N] Servervy [B] Underhåll [U] Ta ut [I] Inventory [Esc] Golv"
+                }),
                 footer,
             );
         }

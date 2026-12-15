@@ -19,5 +19,6 @@ pub use thermal::{
     CoolingId, CoolingType, CoolingUnit, SHUTDOWN_TEMP_C, ThermalGrid, WARNING_TEMP_C,
 };
 pub use world::{
-    ContractStatus, DeviceId, PowerState, RackId, RackSlot, ServerNode, SwitchId, WorldState,
+    ContractStatus, DeviceId, PowerState, RackId, RackPlaceableItem, RackSlot, ServerNode,
+    SwitchId, WorldState,
 };

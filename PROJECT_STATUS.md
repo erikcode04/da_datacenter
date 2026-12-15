@@ -1,3 +1,10 @@
+# FAS 14: Direktmontering i rackvyn
+
+- Tomma U-platser har en klickbar `[ Montera enhet ]`-knapp och genvägen `M`.
+- Place Mode visar lösa servrar och switchar, placeringsvalidering, status samt `[ Place out ]`/`[ Cancel ]`.
+- U-markören flyttar förhandsvisningen; mus, mushjul och tangentbord stöder val av enhet och rackposition.
+- Blinkande giltig/ogiltig förhandsvisning täcker enhetens U-höjd. Montering använder världens befintliga mount-flöde och stannar i Place Mode för batchmontering.
+
 # Projektstatus
 
 ## FAS 13: Fri rackplacering
@@ -21,5 +28,5 @@
 ## Verifiering
 
 - `cargo fmt --check`: godkänd
-- `cargo test`: 91 tester godkända
+- `cargo test`: 94 tester godkända
 - `cargo check`: godkänd

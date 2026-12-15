@@ -126,6 +126,14 @@ pub enum MountDeviceError {
     Rack(#[from] MountError),
 }
 
+#[derive(Debug, Clone)]
+pub struct RackPlaceableItem {
+    pub device_id: DeviceId,
+    pub name: String,
+    pub type_label: &'static str,
+    pub u_height: u8,
+}
+
 impl Rack {
     pub fn device_bounds(&self, index: usize) -> Option<(usize, usize)> {
         let RackSlot::Occupied { device_id, .. } = self.slots.get(index)? else {
@@ -197,6 +205,24 @@ impl Rack {
         bottom_u: u8,
         height: u8,
     ) -> Result<(), MountError> {
+        self.can_mount(bottom_u, height)?;
+        let start = usize::from(bottom_u.checked_sub(1).ok_or(MountError::OutOfBounds)?);
+        let end = start
+            .checked_add(usize::from(height))
+            .ok_or(MountError::OutOfBounds)?;
+        if self.slots.iter().any(|slot| matches!(slot, RackSlot::Occupied { device_id: existing, .. } if *existing == device_id)) {
+            return Err(MountError::AlreadyMounted);
+        }
+        for (index, slot) in self.slots[start..end].iter_mut().enumerate() {
+            *slot = RackSlot::Occupied {
+                device_id,
+                is_bottom_u: index == 0,
+            };
+        }
+        Ok(())
+    }
+
+    fn can_mount(&self, bottom_u: u8, height: u8) -> Result<(), MountError> {
         let start = usize::from(bottom_u.checked_sub(1).ok_or(MountError::OutOfBounds)?);
         let end = start
             .checked_add(usize::from(height))
@@ -204,20 +230,11 @@ impl Rack {
         if height == 0 || end > self.slots.len() || end > usize::from(self.total_u) {
             return Err(MountError::OutOfBounds);
         }
-        if self.slots.iter().any(|slot| matches!(slot, RackSlot::Occupied { device_id: existing, .. } if *existing == device_id)) {
-            return Err(MountError::AlreadyMounted);
-        }
         if self.slots[start..end]
             .iter()
             .any(|slot| !matches!(slot, RackSlot::Empty))
         {
             return Err(MountError::Occupied);
-        }
-        for (index, slot) in self.slots[start..end].iter_mut().enumerate() {
-            *slot = RackSlot::Occupied {
-                device_id,
-                is_bottom_u: index == 0,
-            };
         }
         Ok(())
     }
@@ -445,6 +462,51 @@ pub struct WorldState {
 }
 
 impl WorldState {
+    pub fn available_rack_items(&self) -> Vec<RackPlaceableItem> {
+        let mut items: Vec<_> = self
+            .player_gear
+            .loose_servers
+            .iter()
+            .map(|node| RackPlaceableItem {
+                device_id: DeviceId::Server(node.id),
+                name: node.hostname.clone(),
+                type_label: "SRV",
+                u_height: node.u_height,
+            })
+            .chain(
+                self.player_gear
+                    .loose_switches
+                    .iter()
+                    .map(|switch| RackPlaceableItem {
+                        device_id: DeviceId::Switch(switch.id),
+                        name: switch.hostname.clone(),
+                        type_label: "SW",
+                        u_height: 1,
+                    }),
+            )
+            .collect();
+        items.sort_by(|a, b| {
+            a.type_label
+                .cmp(b.type_label)
+                .then_with(|| a.name.cmp(&b.name))
+        });
+        items
+    }
+
+    pub fn can_mount_at(
+        &self,
+        rack_id: RackId,
+        bottom_u: u8,
+        u_height: u8,
+    ) -> Result<(), MountDeviceError> {
+        self.racks
+            .iter()
+            .find(|rack| rack.id == rack_id)
+            .ok_or(MountDeviceError::MissingRack)?
+            .can_mount(bottom_u, u_height)
+            .map_err(MountDeviceError::Rack)
+    }
+
     pub fn demo() -> Self {
         let width = 20;
         let height = 12;
@@ -1721,6 +1783,7 @@ impl WorldState {
         if duplicate {
             return Err(MountDeviceError::DuplicateDevice);
         }
+        self.can_mount_at(rack_id, start_u, height)?;
         self.racks
             .iter_mut()
             .find(|rack| rack.id == rack_id)
@@ -1849,6 +1912,29 @@ mod tests {
         assert_eq!(
             world.mount_device_in_rack(RackId(0), tall, 1),
             Err(MountDeviceError::Rack(MountError::Occupied))
+        );
+    }
+
+    #[test]
+    fn can_mount_at_checks_height_boundaries_and_overlaps_without_mutation() {
+        let mut world = WorldState::demo();
+        let empty_rack = RackId(1);
+        world.racks[1].slots.fill(RackSlot::Empty);
+        assert_eq!(world.can_mount_at(empty_rack, 42, 1), Ok(()));
+        assert_eq!(world.can_mount_at(empty_rack, 41, 2), Ok(()));
+        assert_eq!(
+            world.can_mount_at(empty_rack, 42, 2),
+            Err(MountDeviceError::Rack(MountError::OutOfBounds))
+        );
+        assert_eq!(
+            world.can_mount_at(RackId(0), 1, 1),
+            Err(MountDeviceError::Rack(MountError::Occupied))
+        );
+        assert!(
+            world.racks[1]
+                .slots
+                .iter()
+                .all(|slot| matches!(slot, RackSlot::Empty))
         );
     }
 

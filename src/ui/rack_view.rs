@@ -13,6 +13,7 @@ use ratatui::{
     text::{Line, Span},
     widgets::{Block, BorderType, Borders, Paragraph, Wrap},
 };
+use std::time::{SystemTime, UNIX_EPOCH};
 
 const GREEN: Color = Color::Rgb(80, 235, 120);
 const YELLOW: Color = Color::Rgb(245, 210, 48);
@@ -21,7 +22,7 @@ const DIM: Color = Color::Rgb(88, 96, 112);
 const CYAN: Color = Color::Rgb(56, 215, 225);
 const SELECTED_BG: Color = Color::Rgb(38, 50, 78);
 
-type Row = (Vec<Span<'static>>, usize, String);
+type Row = (Vec<Span<'static>>, usize, usize, String);
 
 fn fit(spans: Vec<Span<'static>>, width: usize) -> Vec<Span<'static>> {
     let mut out = Vec::new();
@@ -262,7 +263,12 @@ fn build_rows(
         };
         let detailed = zoom == RackZoomLevel::Detailed;
         if detailed {
-            rows.push((border_row(&title, content_width, true), low, String::new()));
+            rows.push((
+                border_row(&title, content_width, true),
+                low,
+                low,
+                String::new(),
+            ));
         }
         for row in 0..=(high - low) {
             let unit = high - row + 1;
@@ -274,10 +280,15 @@ fn build_rows(
                     content_width,
                 )
             };
-            rows.push((spans, low, format!("U{unit:02}")));
+            rows.push((spans, low, unit - 1, format!("U{unit:02}")));
         }
         if detailed {
-            rows.push((border_row("", content_width, false), low, String::new()));
+            rows.push((
+                border_row("", content_width, false),
+                low,
+                low,
+                String::new(),
+            ));
         }
         index = low;
     }
@@ -293,6 +304,11 @@ pub fn render(
     app: &mut AppState,
 ) {
     app.rack_slot_hitboxes.clear();
+    app.rack_place.mount_button = None;
+    app.rack_place.place_item_rows.clear();
+    app.rack_place.place_out_button = None;
+    app.rack_place.place_cancel_button = None;
+    app.rack_place.place_list_rect = None;
     let Some(rack) = world.racks.iter().find(|rack| rack.id == rack_id) else {
         frame.render_widget(Paragraph::new("Racket finns inte."), area);
         return;
@@ -332,8 +348,59 @@ pub fn render(
     }
     offset = offset.min(max_offset);
     app.rack_scroll = Some(offset);
-    for (line_index, (spans, slot, label)) in rows.iter().skip(offset).take(visible).enumerate() {
+    app.rack_place.anim_phase_ms = SystemTime::now()
+        .duration_since(UNIX_EPOCH)
+        .unwrap_or_default()
+        .as_millis() as u64;
+    let preview_item = app
+        .rack_place
+        .active
+        .then(|| world.available_rack_items())
+        .and_then(|items| items.get(app.rack_place.selected_item_index).cloned());
+    let preview_valid = preview_item.as_ref().is_some_and(|item| {
+        u8::try_from(selected + 1)
+            .is_ok_and(|base| world.can_mount_at(rack_id, base, item.u_height).is_ok())
+    });
+    let blink = app.rack_place.anim_phase_ms / 600 % 2 == 0;
+    for (line_index, (spans, slot, u_slot, label)) in
+        rows.iter().skip(offset).take(visible).enumerate()
+    {
         let is_selected = *slot == selected;
+        let is_preview = preview_item.as_ref().is_some_and(|item| {
+            !label.is_empty()
+                && *u_slot >= selected
+                && *u_slot < selected.saturating_add(usize::from(item.u_height))
+        });
+        let line_spans = if is_preview {
+            let item = preview_item.as_ref().expect("preview item checked");
+            let (fg, bg) = if !preview_valid {
+                if blink {
+                    (Color::White, RED)
+                } else {
+                    (RED, Color::Rgb(64, 20, 20))
+                }
+            } else if blink {
+                (Color::Rgb(30, 20, 8), Color::Rgb(245, 130, 32))
+            } else {
+                (Color::Rgb(15, 30, 34), Color::Rgb(56, 215, 225))
+            };
+            let text = if !preview_valid && *u_slot == selected {
+                format!("▶ [FÅR EJ PLATS] {} • {label}", item.name)
+            } else if *u_slot == selected {
+                format!("▶ [PREVIEW] {} ({}U) • {label}", item.name, item.u_height)
+            } else {
+                format!("  [PREVIEW] {} • {label}", item.name)
+            };
+            fit(
+                vec![Span::styled(
+                    text,
+                    Style::default().fg(fg).bg(bg).add_modifier(Modifier::BOLD),
+                )],
+                content_width,
+            )
+        } else {
+            spans.clone()
+        };
         let mut line = vec![
             Span::styled(
                 if is_selected && !label.is_empty() {
@@ -346,14 +413,14 @@ pub fn render(
             Span::styled(format!("{label:<4}"), Style::default().fg(Color::Gray)),
             Span::styled("│ ", Style::default().fg(DIM)),
         ];
-        line.extend(spans.iter().cloned());
+        line.extend(line_spans);
         let mut paragraph = Paragraph::new(Line::from(line));
         if is_selected {
             paragraph = paragraph.style(Style::default().bg(SELECTED_BG));
         }
         let rect = Rect::new(inner.x, inner.y + line_index as u16, inner.width, 1);
         frame.render_widget(paragraph, rect);
-        app.rack_slot_hitboxes.push((rect, *slot));
+        app.rack_slot_hitboxes.push((rect, *u_slot));
     }
 }
 
@@ -406,23 +473,36 @@ pub fn render_inspect(
     world: &WorldState,
     rack_id: RackId,
     node_index: usize,
-    app: &AppState,
+    app: &mut AppState,
 ) {
+    app.rack_place.mount_button = None;
+    app.rack_place.place_item_rows.clear();
+    app.rack_place.place_out_button = None;
+    app.rack_place.place_cancel_button = None;
+    app.rack_place.place_list_rect = None;
+    let slot = resolve_u_slot(world, rack_id, node_index, app.selected_u_slot);
     let block = Block::default()
-        .title(" INSPECT: VALD PLATS ")
+        .title(if app.rack_place.active {
+            format!(" MONTERA I RACK (U{:02}) ", slot + 1)
+        } else {
+            " INSPECT: VALD PLATS ".into()
+        })
         .borders(Borders::ALL);
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let Some(rack) = world.racks.iter().find(|rack| rack.id == rack_id) else {
         return;
     };
-    let slot = resolve_u_slot(world, rack_id, node_index, app.selected_u_slot);
     let (low, high) = rack.device_bounds(slot).unwrap_or((slot, slot));
     let units = if low == high {
         format!("U{:02}", low + 1)
     } else {
         format!("U{:02}–U{:02}", low + 1, high + 1)
     };
+    if app.rack_place.active {
+        render_place_inspect(frame, inner, world, rack_id, slot, app);
+        return;
+    }
     let (sprite, border, lines) = match rack.slots.get(slot) {
         Some(RackSlot::Occupied {
             device_id: DeviceId::Server(id),
@@ -509,7 +589,6 @@ pub fn render_inspect(
             if hot {
                 lines.push("VARNING: öppna U-platser ger varmluftsläckage.".into());
             }
-            lines.push("[B] Montera enhet / blankningspanel".into());
             (empty_slot_sprite(), if hot { RED } else { DIM }, lines)
         }
     };
@@ -532,9 +611,179 @@ pub fn render_inspect(
     } else {
         inner
     };
+    let empty_slot = matches!(rack.slots.get(slot), Some(RackSlot::Empty));
+    let button = empty_slot.then(|| {
+        Rect::new(
+            text_area.x,
+            text_area.bottom().saturating_sub(1),
+            text_area.width,
+            1,
+        )
+    });
+    let content_area = if empty_slot && text_area.height > 0 {
+        Rect::new(
+            text_area.x,
+            text_area.y,
+            text_area.width,
+            text_area.height.saturating_sub(1),
+        )
+    } else {
+        text_area
+    };
     frame.render_widget(
         Paragraph::new(lines.into_iter().map(Line::from).collect::<Vec<_>>())
             .wrap(Wrap { trim: false }),
-        text_area,
+        content_area,
     );
+    if let Some(button) = button {
+        let label = format!(
+            "[ Montera enhet ] (M) • {} tillgängliga",
+            world.available_rack_items().len()
+        );
+        frame.render_widget(
+            Paragraph::new(label).style(
+                Style::default()
+                    .fg(Color::Rgb(25, 20, 12))
+                    .bg(Color::Rgb(245, 130, 32))
+                    .add_modifier(Modifier::BOLD),
+            ),
+            button,
+        );
+        app.rack_place.mount_button = Some(button);
+    }
+}
+
+fn render_place_inspect(
+    frame: &mut Frame,
+    area: Rect,
+    world: &WorldState,
+    rack_id: RackId,
+    selected_slot: usize,
+    app: &mut AppState,
+) {
+    if area.width == 0 || area.height == 0 {
+        return;
+    }
+    let items: Vec<crate::sim::RackPlaceableItem> = world.available_rack_items();
+    if !items.is_empty() {
+        app.rack_place.selected_item_index =
+            app.rack_place.selected_item_index.min(items.len() - 1);
+    }
+    let selected_item = items.get(app.rack_place.selected_item_index);
+    let valid_height = area.height >= 4;
+    let list_height = if valid_height {
+        area.height.saturating_sub(3)
+    } else {
+        area.height.saturating_sub(1)
+    };
+    let list_rect = Rect::new(area.x, area.y, area.width, list_height);
+    app.rack_place.place_list_rect = Some(list_rect);
+    let visible = usize::from(list_height);
+    if app.rack_place.selected_item_index < app.rack_place.scroll_offset {
+        app.rack_place.scroll_offset = app.rack_place.selected_item_index;
+    } else if visible > 0
+        && app.rack_place.selected_item_index >= app.rack_place.scroll_offset + visible
+    {
+        app.rack_place.scroll_offset = app.rack_place.selected_item_index + 1 - visible;
+    }
+    app.rack_place.scroll_offset = app
+        .rack_place
+        .scroll_offset
+        .min(items.len().saturating_sub(visible));
+    let list_lines = if items.is_empty() {
+        vec![Line::styled(
+            "Inga fler enheter i inventariet.",
+            Style::default().fg(DIM),
+        )]
+    } else {
+        items
+            .iter()
+            .enumerate()
+            .skip(app.rack_place.scroll_offset)
+            .take(visible)
+            .map(|(index, item)| {
+                let selected = index == app.rack_place.selected_item_index;
+                let line = Line::from(format!(
+                    "{} [{}] {} ({}U)",
+                    if selected { "▶" } else { " " },
+                    item.type_label,
+                    item.name,
+                    item.u_height
+                ));
+                let y = list_rect.y + (index - app.rack_place.scroll_offset) as u16;
+                app.rack_place
+                    .place_item_rows
+                    .push((index, Rect::new(list_rect.x, y, list_rect.width, 1)));
+                if selected {
+                    line.style(
+                        Style::default()
+                            .fg(Color::Yellow)
+                            .add_modifier(Modifier::BOLD),
+                    )
+                } else {
+                    line
+                }
+            })
+            .collect()
+    };
+    frame.render_widget(Paragraph::new(list_lines), list_rect);
+    if !valid_height {
+        return;
+    }
+
+    let detail_y = area.y + area.height - 3;
+    let detail_rect = Rect::new(area.x, detail_y, area.width, 1);
+    let status_rect = Rect::new(area.x, detail_y + 1, area.width, 1);
+    let button_y = area.y + area.height - 1;
+    let buttons = Rect::new(area.x, button_y, area.width, 1);
+    let target = u8::try_from(selected_slot + 1).ok();
+    let check = selected_item
+        .and_then(|item| target.map(|base| world.can_mount_at(rack_id, base, item.u_height)));
+    let status = match (&selected_item, &check) {
+        (Some(item), Some(Ok(()))) => format!(
+            "{} • {}U • U{:02}–U{:02} • Redo att placera",
+            item.name,
+            item.u_height,
+            target.unwrap_or(0),
+            target.unwrap_or(0) + item.u_height.saturating_sub(1)
+        ),
+        (_, Some(Err(error))) => format!("Får ej plats: {error}"),
+        _ => "Ingen enhet vald".into(),
+    };
+    frame.render_widget(
+        Paragraph::new(status).style(Style::default().fg(match check {
+            Some(Ok(())) => GREEN,
+            Some(Err(_)) => RED,
+            None => DIM,
+        })),
+        detail_rect,
+    );
+    frame.render_widget(
+        Paragraph::new(app.rack_place.message.as_str()).style(Style::default().fg(Color::Yellow)),
+        status_rect,
+    );
+    let (place_label, cancel_label) = if area.width >= 24 {
+        ("[ Place out ]", "[ Cancel ]")
+    } else {
+        ("[Place]", "[Cancel]")
+    };
+    let left_width = area.width / 2;
+    let place_rect = Rect::new(area.x, buttons.y, left_width, 1);
+    let cancel_rect = Rect::new(place_rect.right(), buttons.y, area.width - left_width, 1);
+    let place_style = if check.is_some_and(|result| result.is_ok()) {
+        Style::default()
+            .fg(Color::Black)
+            .bg(Color::Rgb(115, 210, 115))
+            .add_modifier(Modifier::BOLD)
+    } else {
+        Style::default().fg(DIM)
+    };
+    frame.render_widget(Paragraph::new(place_label).style(place_style), place_rect);
+    frame.render_widget(
+        Paragraph::new(cancel_label)
+            .style(Style::default().fg(Color::White).bg(Color::Rgb(75, 75, 85))),
+        cancel_rect,
+    );
+    app.rack_place.place_out_button = Some(place_rect);
+    app.rack_place.place_cancel_button = Some(cancel_rect);
 }
