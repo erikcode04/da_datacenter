@@ -593,7 +593,10 @@ impl WorldState {
                 && self.linked_peer(target)? == source
                 && matches!(
                     (source.kind, target.kind),
-                    (PortKind::Bmc, PortKind::Bmc) | (PortKind::Nic(_), PortKind::Nic(_))
+                    (PortKind::Bmc, PortKind::Bmc)
+                        | (PortKind::Nic(_), PortKind::Nic(_))
+                        | (PortKind::Customer(_), PortKind::Nic(_) | PortKind::Bmc)
+                        | (PortKind::Nic(_) | PortKind::Bmc, PortKind::Customer(_))
                 )
             {
                 return Ok(PingResult {
@@ -615,7 +618,16 @@ impl WorldState {
             DeviceId::Server(_) if id.kind == PortKind::Bmc => SwitchTier::OobManagement,
             DeviceId::Server(_) => SwitchTier::LeafToR,
             DeviceId::Switch(_) => SwitchTier::OobManagement,
-            DeviceId::Customer(_) => SwitchTier::LeafToR,
+            DeviceId::Customer(_) => {
+                if self
+                    .port(id)
+                    .is_some_and(|port| port.form_factor == PortFormFactor::Rj45)
+                {
+                    SwitchTier::OobManagement
+                } else {
+                    SwitchTier::LeafToR
+                }
+            }
         };
         if left.tier != expected(source) || right.tier != expected(target) {
             return Err(PingError::Isolated);

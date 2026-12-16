@@ -220,7 +220,14 @@ fn floor_pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize) -> 
     }
 }
 
-fn pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize, phase: bool) -> Color {
+pub(super) fn pixel(
+    world: &WorldState,
+    x: usize,
+    y: usize,
+    px: usize,
+    py: usize,
+    phase: bool,
+) -> Color {
     let tile = world.floor.tile(x, y);
     let base = floor_pixel(world, x, y, px, py);
     if (x, y) == (world.player.x, world.player.y) {

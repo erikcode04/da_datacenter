@@ -1,3 +1,17 @@
+# FAS 18: Kundportar och snabbkabling
+
+- Kund-demarc har flera portar med individuella länkar, IP-inställningar och portåtgärder. Äldre sparfiler med en kundport kan fortfarande laddas.
+- Kundvyn visar kontraktets IP, subnät, gateway och VLAN samt serverns nätverksmatchning. Portmenyn visar anslutningar och stöder tangentbord och mus.
+- `F` öppnar den externa rackväljaren med vald kundport som låst källa; `Enter` öppnar portpanelen och `X/G/C/A` utför portåtgärder.
+- SLA kontrollerar vald kundport eller en aktiv port på kontraktets VLAN och verifierar nätverksvägen till servern.
+
+# FAS 17: Visuell extern rackväljare
+
+- `[X] Koppla till extern` i snabbkabling visar datacentergolvet och förhandsgranskar markerat racks enheter och kompatibla portar.
+- `WASD`/piltangenter eller mushovring flyttar en separat markör; `Enter`/klick väljer rack och `Esc`/Tillbaka avbryter utan att flytta spelaren.
+- Golvkartan har större rutor och följer markören. Mushjulet flyttar markören vertikalt och `Shift` + mushjul horisontellt.
+- Avståndet visas som ett uppskattat spann beroende på U-plats; DAC mellan rack är inte tillåtet enligt befintliga kablingsregler.
+
 # FAS 16: Snabbkabling från switch
 
 - `F` eller `[F] Snabbkabling` på switchens baksida öppnar en racköversikt, kabelväljare och målportar.

@@ -134,6 +134,17 @@ pub struct RackPlaceableItem {
     pub u_height: u8,
 }
 
+fn cable_distance_meters(
+    u_a: usize,
+    x_a: usize,
+    y_a: usize,
+    u_b: usize,
+    x_b: usize,
+    y_b: usize,
+) -> f32 {
+    0.5 + u_a.abs_diff(u_b) as f32 * 0.04445 + (x_a.abs_diff(x_b) + y_a.abs_diff(y_b)) as f32
+}
+
 impl Rack {
     pub fn device_bounds(&self, index: usize) -> Option<(usize, usize)> {
         let RackSlot::Occupied { device_id, .. } = self.slots.get(index)? else {
@@ -411,7 +422,24 @@ impl ServerNode {
 pub struct CustomerDemarc {
     pub label: String,
     pub grid_pos: (u16, u16),
-    pub port: NetworkPort,
+    #[serde(alias = "port", deserialize_with = "deserialize_customer_ports")]
+    pub ports: Vec<NetworkPort>,
+}
+
+fn deserialize_customer_ports<'de, D>(deserializer: D) -> Result<Vec<NetworkPort>, D::Error>
+where
+    D: serde::Deserializer<'de>,
+{
+    #[derive(Deserialize)]
+    #[serde(untagged)]
+    enum Ports {
+        Multiple(Vec<NetworkPort>),
+        Single(NetworkPort),
+    }
+    Ok(match Ports::deserialize(deserializer)? {
+        Ports::Multiple(ports) => ports,
+        Ports::Single(port) => vec![port],
+    })
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
@@ -430,6 +458,12 @@ pub struct CustomerContract {
     pub min_ram_gb: u32,
     pub min_storage_gb: u32,
     pub required_vlan: u16,
+    #[serde(default)]
+    pub target_port_name: Option<String>,
+    #[serde(default)]
+    pub customer_ip_cidr: String,
+    #[serde(default)]
+    pub gateway_ip: Option<String>,
     pub target_cpu_load_pct: f32,
     pub payout_per_tick: f64,
     pub assigned_node: Option<NodeId>,
@@ -670,13 +704,49 @@ impl WorldState {
         customer_port.ip_config = Some(IpConfig {
             address: "10.0.0.100".into(),
             cidr: 24,
-            gateway: None,
+            gateway: Some("10.0.0.254".into()),
             vlan: Some(10),
         });
         world.customer_demarc = Some(CustomerDemarc {
             label: "CUST-DEMARC-01".into(),
             grid_pos: (1, 4),
-            port: customer_port,
+            ports: vec![
+                customer_port,
+                {
+                    let mut port = NetworkPort::demo(
+                        PortId {
+                            owner: DeviceId::Customer(1),
+                            kind: PortKind::Customer(1),
+                        },
+                        "cust1",
+                        PortFormFactor::Sfp28,
+                    );
+                    port.ip_config = Some(IpConfig {
+                        address: "10.0.20.1".into(),
+                        cidr: 24,
+                        gateway: Some("10.0.20.254".into()),
+                        vlan: Some(20),
+                    });
+                    port
+                },
+                {
+                    let mut port = NetworkPort::demo(
+                        PortId {
+                            owner: DeviceId::Customer(1),
+                            kind: PortKind::Customer(2),
+                        },
+                        "cust-oob",
+                        PortFormFactor::Rj45,
+                    );
+                    port.ip_config = Some(IpConfig {
+                        address: "10.99.0.10".into(),
+                        cidr: 24,
+                        gateway: None,
+                        vlan: Some(99),
+                    });
+                    port
+                },
+            ],
         });
         world.contracts = vec![CustomerContract {
             id: 1,
@@ -685,6 +755,9 @@ impl WorldState {
             min_ram_gb: 64,
             min_storage_gb: 1000,
             required_vlan: 10,
+            target_port_name: Some("cust0".into()),
+            customer_ip_cidr: "10.0.0.100/24".into(),
+            gateway_ip: Some("10.0.0.254".into()),
             target_cpu_load_pct: 35.0,
             payout_per_tick: 12.5,
             assigned_node: Some(NodeId(0)),
@@ -780,7 +853,10 @@ impl WorldState {
     }
 
     pub fn ports(&self) -> impl Iterator<Item = &NetworkPort> {
-        let customers = self.customer_demarc.iter().map(|demarc| &demarc.port);
+        let customers = self
+            .customer_demarc
+            .iter()
+            .flat_map(|demarc| demarc.ports.iter());
         self.nodes
             .iter()
             .flat_map(|node| std::iter::once(&node.bmc.oob_port).chain(node.nics.iter()))
@@ -794,8 +870,8 @@ impl WorldState {
 
     pub(super) fn port_mut(&mut self, id: PortId) -> Option<&mut NetworkPort> {
         if let Some(demarc) = &mut self.customer_demarc {
-            if demarc.port.id == id {
-                return Some(&mut demarc.port);
+            if let Some(port) = demarc.ports.iter_mut().find(|port| port.id == id) {
+                return Some(port);
             }
         }
         self.nodes
@@ -811,7 +887,16 @@ impl WorldState {
 
     fn device_location(&self, id: DeviceId) -> Option<(Option<RackId>, usize, usize, usize)> {
         if let DeviceId::Customer(_) = id {
-            return Some((None, 42, 1, 4));
+            let demarc = self.customer_demarc.as_ref()?;
+            if !demarc.ports.iter().any(|port| port.id.owner == id) {
+                return None;
+            }
+            return Some((
+                None,
+                42,
+                usize::from(demarc.grid_pos.0),
+                usize::from(demarc.grid_pos.1),
+            ));
         }
         let (rack, u) = self.racks.iter().find_map(|rack| {
             rack.slots
@@ -839,12 +924,65 @@ impl WorldState {
         ))
     }
 
+    pub fn rack_position(&self, id: RackId) -> Option<(usize, usize)> {
+        if self.floor.width == 0 || !self.racks.iter().any(|rack| rack.id == id) {
+            return None;
+        }
+        let index = self
+            .floor
+            .tiles
+            .iter()
+            .position(|tile| *tile == Tile::Rack(id))?;
+        let position = (index % self.floor.width, index / self.floor.width);
+        (position.1 < self.floor.height).then_some(position)
+    }
+
+    pub fn rack_at_pos(&self, x: usize, y: usize) -> Option<&Rack> {
+        let Tile::Rack(id) = self.floor.tile(x, y)? else {
+            return None;
+        };
+        self.racks.iter().find(|rack| rack.id == id)
+    }
+
+    pub fn source_rack(&self, port: PortId) -> Option<RackId> {
+        self.port(port)?;
+        self.device_location(port.owner)?.0
+    }
+
+    pub fn source_position(&self, port: PortId) -> Option<(usize, usize)> {
+        self.port(port)?;
+        let (_, _, x, y) = self.device_location(port.owner)?;
+        Some((x, y))
+    }
+
+    pub fn estimate_rack_distance_meters(
+        &self,
+        source: PortId,
+        target: RackId,
+    ) -> Option<(f32, f32)> {
+        self.port(source)?;
+        let (_, source_u, sx, sy) = self.device_location(source.owner)?;
+        let (tx, ty) = self.rack_position(target)?;
+        let rack = self.racks.iter().find(|rack| rack.id == target)?;
+        if rack.slots.is_empty() {
+            return None;
+        }
+        let last = rack.slots.len() - 1;
+        let nearest = source_u.min(last);
+        let min = cable_distance_meters(source_u, sx, sy, nearest, tx, ty);
+        let max = cable_distance_meters(source_u, sx, sy, 0, tx, ty)
+            .max(cable_distance_meters(source_u, sx, sy, last, tx, ty));
+        Some((min, max))
+    }
+
     pub(super) fn port_powered(&self, id: PortId) -> bool {
         if let DeviceId::Customer(_) = id.owner {
-            return self
-                .customer_demarc
-                .as_ref()
-                .is_some_and(|demarc| demarc.port.admin_up);
+            return self.customer_demarc.as_ref().is_some_and(|demarc| {
+                demarc
+                    .ports
+                    .iter()
+                    .any(|port| port.id == id && port.admin_up)
+            });
         }
         let Some((rack_id, _, _, _)) = self.device_location(id.owner) else {
             return false;
@@ -888,10 +1026,10 @@ impl WorldState {
         let (b_tier, b_kind) = endpoint(b).ok_or(CableError::PortNotFound)?;
         let valid = match (a_tier, b_tier) {
             (None, None) if matches!(a_kind, PortKind::Customer(_)) => {
-                matches!(b_kind, PortKind::Nic(_) | PortKind::Switch(_))
+                matches!(b_kind, PortKind::Nic(_) | PortKind::Bmc)
             }
             (None, None) if matches!(b_kind, PortKind::Customer(_)) => {
-                matches!(a_kind, PortKind::Nic(_) | PortKind::Switch(_))
+                matches!(a_kind, PortKind::Nic(_) | PortKind::Bmc)
             }
             (None, None) => matches!(
                 (a_kind, b_kind),
@@ -901,8 +1039,12 @@ impl WorldState {
             (None, Some(SwitchTier::LeafToR)) if matches!(a_kind, PortKind::Customer(_)) => true,
             (Some(SwitchTier::LeafToR), None) => matches!(b_kind, PortKind::Nic(_)),
             (None, Some(SwitchTier::LeafToR)) => matches!(a_kind, PortKind::Nic(_)),
-            (Some(SwitchTier::OobManagement), None) => b_kind == PortKind::Bmc,
-            (None, Some(SwitchTier::OobManagement)) => a_kind == PortKind::Bmc,
+            (Some(SwitchTier::OobManagement), None) => {
+                matches!(b_kind, PortKind::Bmc | PortKind::Customer(_))
+            }
+            (None, Some(SwitchTier::OobManagement)) => {
+                matches!(a_kind, PortKind::Bmc | PortKind::Customer(_))
+            }
             (Some(SwitchTier::LeafToR), Some(SwitchTier::Spine))
             | (Some(SwitchTier::Spine), Some(SwitchTier::LeafToR)) => true,
             _ => false,
@@ -935,9 +1077,7 @@ impl WorldState {
         let (rack_b, u_b, x_b, y_b) = self
             .device_location(b.owner)
             .ok_or(CableError::MissingLocation)?;
-        let length = 0.5
-            + (u_a.abs_diff(u_b) as f32 * 0.04445)
-            + (x_a.abs_diff(x_b) + y_a.abs_diff(y_b)) as f32;
+        let length = cable_distance_meters(u_a, x_a, y_a, u_b, x_b, y_b);
         let connector = cable_type.connector();
         super::cables::validate_connection(
             cable_type,
@@ -1152,13 +1292,15 @@ impl WorldState {
 
     pub fn update_network(&mut self) {
         if let Some(demarc) = &mut self.customer_demarc {
-            demarc.port.link_state = if !demarc.port.admin_up {
-                LinkState::DownAdmin
-            } else if demarc.port.connected_cable.is_some() {
-                LinkState::DownMismatch(LinkError::BrokenConnection)
-            } else {
-                LinkState::DownNoCable
-            };
+            for port in &mut demarc.ports {
+                port.link_state = if !port.admin_up {
+                    LinkState::DownAdmin
+                } else if port.connected_cable.is_some() {
+                    LinkState::DownMismatch(LinkError::BrokenConnection)
+                } else {
+                    LinkState::DownNoCable
+                };
+            }
         }
         for node in &mut self.nodes {
             for port in std::iter::once(&mut node.bmc.oob_port).chain(node.nics.iter_mut()) {
@@ -1296,31 +1438,45 @@ impl WorldState {
     }
 
     fn update_customer_contracts(&mut self) {
-        let demarc_port = self
-            .customer_demarc
-            .as_ref()
-            .map(|demarc| demarc.port.clone());
-        let Some(demarc_port) = demarc_port else {
-            return;
-        };
-        let reachability: Vec<(u32, bool)> = self
-            .contracts
-            .iter()
-            .filter_map(|contract| {
-                let node_id = contract.assigned_node?;
-                let node = self.nodes.iter().find(|node| node.id == node_id)?;
-                let reachable = node.nics.iter().any(|nic| {
-                    nic.ip_config
-                        .as_ref()
-                        .is_some_and(|ip| ip.vlan == Some(contract.required_vlan))
-                        && self.ping(demarc_port.id, nic.id).is_ok()
-                });
-                Some((contract.id, reachable))
-            })
-            .collect();
+        let connectivity: Vec<(bool, bool)> =
+            self.contracts
+                .iter()
+                .map(|contract| {
+                    let ports = self
+                        .customer_demarc
+                        .iter()
+                        .flat_map(|demarc| demarc.ports.iter())
+                        .filter(|port| match &contract.target_port_name {
+                            Some(name) => &port.name == name,
+                            None => port
+                                .ip_config
+                                .as_ref()
+                                .is_some_and(|ip| ip.vlan == Some(contract.required_vlan)),
+                        })
+                        .filter(|port| matches!(port.link_state, LinkState::Up { .. }))
+                        .collect::<Vec<_>>();
+                    let linked = !ports.is_empty();
+                    let reachable = contract
+                        .assigned_node
+                        .and_then(|id| self.nodes.iter().find(|node| node.id == id))
+                        .is_some_and(|node| {
+                            ports.iter().any(|port| {
+                                port.ip_config
+                                    .as_ref()
+                                    .is_some_and(|ip| ip.vlan == Some(contract.required_vlan))
+                                    && node.nics.iter().any(|nic| {
+                                        nic.ip_config.as_ref().is_some_and(|ip| {
+                                            ip.vlan == Some(contract.required_vlan)
+                                        }) && self.ping(port.id, nic.id).is_ok()
+                                    })
+                            })
+                        });
+                    (linked, reachable)
+                })
+                .collect();
         self.last_revenue_per_tick = 0.0;
-        for contract in &mut self.contracts {
-            if !matches!(demarc_port.link_state, LinkState::Up { .. }) {
+        for (contract, (linked, reachable)) in self.contracts.iter_mut().zip(connectivity) {
+            if !linked {
                 contract.status = if matches!(contract.status, ContractStatus::Active) {
                     ContractStatus::Breached("Kabel eller kundlänk borta".into())
                 } else {
@@ -1365,10 +1521,6 @@ impl WorldState {
                     ContractStatus::Breached("Otillräckligt RAM eller lagring".into());
                 continue;
             }
-            let reachable = reachability
-                .iter()
-                .find(|(id, _)| *id == contract.id)
-                .is_some_and(|(_, reachable)| *reachable);
             if !reachable {
                 contract.status = ContractStatus::Breached("Fel VLAN eller ingen nåbar väg".into());
                 continue;
@@ -1858,6 +2010,39 @@ mod tests {
     use super::*;
 
     #[test]
+    fn rack_distance_estimate_bounds_actual_cable_length() {
+        let mut world = WorldState::demo();
+        let source = PortId {
+            owner: DeviceId::Switch(SwitchId(0)),
+            kind: PortKind::Switch(1),
+        };
+        let target = PortId {
+            owner: DeviceId::Server(NodeId(2)),
+            kind: PortKind::Nic(0),
+        };
+        world.disconnect_port(target).unwrap();
+        let before = serde_json::to_value(&world).unwrap();
+        let (min, max) = world
+            .estimate_rack_distance_meters(source, RackId(1))
+            .unwrap();
+        let length = world
+            .can_connect_ports(source, target, CableType::MmfOm4)
+            .unwrap();
+        assert!((min - 5.5).abs() < 0.0001);
+        assert!(length >= min && length <= max);
+        assert_eq!(
+            world.rack_at_pos(10, 3).map(|rack| rack.id),
+            Some(RackId(1))
+        );
+        assert_eq!(world.source_rack(source), Some(RackId(0)));
+        assert_eq!(
+            world.estimate_rack_distance_meters(source, RackId(999)),
+            None
+        );
+        assert_eq!(serde_json::to_value(&world).unwrap(), before);
+    }
+
+    #[test]
     fn quick_cable_validation_is_pure_and_checks_topology_and_optics() {
         let mut world = WorldState::demo();
         let source = PortId {
@@ -1932,7 +2117,7 @@ mod tests {
     fn customer_demarc_tile_contract_cables_and_economy() {
         let mut world = WorldState::demo();
         assert_eq!(world.floor.tile(1, 4), Some(Tile::CustomerDemarc));
-        let cust = world.customer_demarc.as_ref().unwrap().port.id;
+        let cust = world.customer_demarc.as_ref().unwrap().ports[0].id;
         let leaf_port = PortId {
             owner: DeviceId::Switch(SwitchId(0)),
             kind: PortKind::Switch(1),
@@ -1962,6 +2147,117 @@ mod tests {
             world.contracts[0].status,
             ContractStatus::Breached(_) | ContractStatus::PendingLink
         ));
+    }
+
+    #[test]
+    fn customer_ports_update_independently_and_contract_selects_correct_port() {
+        let mut world = WorldState::demo();
+        let ports = &world.customer_demarc.as_ref().unwrap().ports;
+        assert_eq!(
+            ports
+                .iter()
+                .map(|port| port.name.as_str())
+                .collect::<Vec<_>>(),
+            ["cust0", "cust1", "cust-oob"]
+        );
+        let ids = ports
+            .iter()
+            .map(|port| port.id)
+            .collect::<std::collections::HashSet<_>>();
+        assert_eq!(ids.len(), 3);
+        let cust1 = ports[1].id;
+        let oob = ports[2].id;
+        assert_eq!(world.contracts[0].customer_ip_cidr, "10.0.0.100/24");
+        assert_eq!(world.contracts[0].gateway_ip.as_deref(), Some("10.0.0.254"));
+        assert_eq!(world.contracts[0].required_vlan, 10);
+        let ip = world.port_mut(cust1).unwrap().ip_config.as_mut().unwrap();
+        ip.address = "10.0.0.101".into();
+        ip.vlan = Some(10);
+        let leaf = world.switches[0].ports[1].id;
+        world
+            .connect_ports(cust1, leaf, CableType::MmfOm4, true)
+            .unwrap();
+        world.port_mut(oob).unwrap().admin_up = false;
+        world.update_network();
+        assert!(matches!(
+            world.port(cust1).unwrap().link_state,
+            LinkState::Up { .. }
+        ));
+        assert_eq!(world.port(oob).unwrap().link_state, LinkState::DownAdmin);
+        assert_eq!(
+            world.customer_demarc.as_ref().unwrap().ports[0].link_state,
+            LinkState::DownNoCable
+        );
+        world.update_customer_contracts();
+        assert_eq!(world.contracts[0].status, ContractStatus::PendingLink);
+        world.contracts[0].target_port_name = None;
+        world.update_customer_contracts();
+        assert_eq!(world.contracts[0].status, ContractStatus::Active);
+        world.switches[0].ports[1].vlan_mode = Some(PortVlanMode::Access(20));
+        world.update_customer_contracts();
+        assert!(matches!(
+            world.contracts[0].status,
+            ContractStatus::Breached(_)
+        ));
+        world.switches[0].ports[1].vlan_mode = Some(PortVlanMode::Access(10));
+        world.contracts[0].target_port_name = Some("cust1".into());
+        world
+            .port_mut(cust1)
+            .unwrap()
+            .ip_config
+            .as_mut()
+            .unwrap()
+            .vlan = Some(20);
+        world.update_customer_contracts();
+        assert!(matches!(
+            world.contracts[0].status,
+            ContractStatus::Breached(_)
+        ));
+        world.customer_demarc = None;
+        world.update_customer_contracts();
+        assert_eq!(world.last_revenue_per_tick, 0.0);
+    }
+
+    #[test]
+    fn customer_oob_can_connect_to_oob_switch() {
+        let mut world = WorldState::demo();
+        let customer = world.customer_demarc.as_ref().unwrap().ports[2].id;
+        let target = world.switches[5].ports[0].id;
+        world.disconnect_port(target).unwrap();
+        assert!(
+            world
+                .can_connect_ports(customer, target, CableType::Cat6A)
+                .is_ok()
+        );
+        world
+            .connect_ports(customer, target, CableType::Cat6A, true)
+            .unwrap();
+        assert!(matches!(
+            world.port(customer).unwrap().link_state,
+            LinkState::Up { .. }
+        ));
+        let bmc = world.nodes[1].bmc.oob_port.id;
+        world.port_mut(bmc).unwrap().ip_config = Some(IpConfig {
+            address: "10.99.0.11".into(),
+            cidr: 24,
+            gateway: None,
+            vlan: Some(99),
+        });
+        assert!(world.ping(customer, bmc).is_ok());
+    }
+
+    #[test]
+    fn customer_can_ping_directly_connected_server() {
+        let mut world = WorldState::demo();
+        let customer = world.customer_demarc.as_ref().unwrap().ports[0].id;
+        let server = world.nodes[0].nics[0].id;
+        world.disconnect_port(server).unwrap();
+        world
+            .connect_ports(customer, server, CableType::MmfOm4, true)
+            .unwrap();
+        assert!(world.ping(customer, server).is_ok());
+        world.update_customer_contracts();
+        assert_eq!(world.contracts[0].status, ContractStatus::Active);
     }
 
     #[test]

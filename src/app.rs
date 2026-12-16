@@ -212,6 +212,12 @@ impl Default for NetworkUi {
 pub struct CustomerUi {
     pub contract_idx: usize,
     pub message: String,
+    pub selected_port: usize,
+    pub port_scroll: usize,
+    pub port_rects: Vec<(usize, Rect)>,
+    pub port_list_rect: Option<Rect>,
+    pub action_rects: Vec<(KeyCode, Rect)>,
+    pub quick_cable: Option<quick_cable::QuickCableState>,
 }
 
 #[allow(dead_code)]
@@ -543,8 +549,10 @@ impl AppState {
             return false;
         }
         if matches!(key.code, KeyCode::Char('q' | 'Q'))
-            && !(matches!(self.mode, AppMode::SwitchInspect { .. })
+            && !((matches!(self.mode, AppMode::SwitchInspect { .. })
                 && self.switch_inspect.quick_cable.is_some())
+                || (matches!(self.mode, AppMode::CustomerInspect)
+                    && self.customer.quick_cable.is_some()))
         {
             return true;
         }
@@ -1217,20 +1225,54 @@ impl AppState {
                     _ => {}
                 }
             }
+            AppMode::CustomerInspect if self.customer.quick_cable.is_some() => {
+                if key.code == KeyCode::Esc
+                    || self
+                        .customer
+                        .quick_cable
+                        .as_mut()
+                        .is_some_and(|quick| quick.handle_key(world, key.code))
+                {
+                    self.customer.quick_cable = None;
+                }
+            }
             AppMode::CustomerInspect => match key.code {
                 KeyCode::Esc | KeyCode::Char('e' | 'E') => {
                     self.mode = AppMode::Default;
                 }
-                KeyCode::Up | KeyCode::Char('w' | 'W') if !world.contracts.is_empty() => {
+                KeyCode::Char('w' | 'W') if !world.contracts.is_empty() => {
                     self.customer.contract_idx = self
                         .customer
                         .contract_idx
                         .checked_sub(1)
                         .unwrap_or(world.contracts.len() - 1);
                 }
-                KeyCode::Down | KeyCode::Char('s' | 'S') if !world.contracts.is_empty() => {
+                KeyCode::Char('s' | 'S') if !world.contracts.is_empty() => {
                     self.customer.contract_idx =
                         (self.customer.contract_idx + 1) % world.contracts.len();
+                }
+                KeyCode::Up | KeyCode::Char('k') => {
+                    let count = world
+                        .customer_demarc
+                        .as_ref()
+                        .map_or(0, |demarc| demarc.ports.len());
+                    if count > 0 {
+                        self.customer.selected_port = self
+                            .customer
+                            .selected_port
+                            .min(count - 1)
+                            .checked_sub(1)
+                            .unwrap_or(count - 1);
+                    }
+                }
+                KeyCode::Down | KeyCode::Char('j') => {
+                    let count = world
+                        .customer_demarc
+                        .as_ref()
+                        .map_or(0, |demarc| demarc.ports.len());
+                    if count > 0 {
+                        self.customer.selected_port = (self.customer.selected_port + 1) % count;
+                    }
                 }
                 KeyCode::Char(' ') | KeyCode::Char('t' | 'T') => {
                     if let Some(contract) = world.contracts.get_mut(self.customer.contract_idx) {
@@ -1238,8 +1280,9 @@ impl AppState {
                             let current = contract
                                 .assigned_node
                                 .and_then(|id| world.nodes.iter().position(|node| node.id == id))
-                                .unwrap_or(usize::MAX);
-                            let next = (current + 1) % world.nodes.len();
+                                .map(|index| (index + 1) % world.nodes.len())
+                                .unwrap_or(0);
+                            let next = current;
                             let node = &world.nodes[next];
                             contract.assigned_node = Some(node.id);
                             contract.status = crate::sim::ContractStatus::PendingServer;
@@ -1248,19 +1291,38 @@ impl AppState {
                     }
                 }
                 KeyCode::Enter | KeyCode::Char('n' | 'N') => {
-                    if let Some(demarc) = &world.customer_demarc {
+                    if let Some(port) = world
+                        .customer_demarc
+                        .as_ref()
+                        .and_then(|demarc| demarc.ports.get(self.customer.selected_port))
+                    {
                         self.network = NetworkUi::default();
                         self.network.previous = Some(AppMode::CustomerInspect);
-                        self.network.source = Some(demarc.port.id);
                         self.network.selected = world
                             .ports()
-                            .position(|port| port.id == demarc.port.id)
-                            .unwrap_or(0);
-                        self.network.message = "Välj switch-/serverport och tryck Enter.".into();
+                            .position(|item| item.id == port.id)
+                            .expect("customer port is included in world ports");
+                        self.network.message =
+                            "Tryck Enter för att välja kabelns första port.".into();
                         self.mode = AppMode::Network {
                             rack_id: RackId(0),
                             selected_node_index: 0,
                         };
+                    }
+                }
+                KeyCode::Char('f' | 'F') => self.start_customer_quick_cable(world),
+                code @ KeyCode::Char('x' | 'X' | 'g' | 'G' | 'c' | 'C' | 'a' | 'A') => {
+                    if let Some(id) = world
+                        .customer_demarc
+                        .as_ref()
+                        .and_then(|demarc| demarc.ports.get(self.customer.selected_port))
+                        .map(|port| port.id)
+                    {
+                        if let Some(message) = port_action(world, id, code) {
+                            self.customer.message = message;
+                        }
+                    } else {
+                        self.customer.message = "Ingen kundport vald.".into();
                     }
                 }
                 _ => {}
@@ -1658,6 +1720,32 @@ impl AppState {
         }
     }
 
+    fn start_customer_quick_cable(&mut self, world: &WorldState) {
+        let Some(port) = world
+            .customer_demarc
+            .as_ref()
+            .and_then(|demarc| demarc.ports.get(self.customer.selected_port))
+        else {
+            self.customer.message = "Ingen kundport vald.".into();
+            return;
+        };
+        let Some(rack) = world
+            .racks
+            .iter()
+            .find(|rack| world.rack_position(rack.id).is_some())
+        else {
+            self.customer.message = "Inget rack finns på golvet att koppla till.".into();
+            return;
+        };
+        let mut quick = quick_cable::QuickCableState::from_port(world, rack.id, port.id);
+        quick.open_external_picker(world);
+        if quick.external_picker_open {
+            self.customer.quick_cable = Some(quick);
+        } else {
+            self.customer.message = quick.message;
+        }
+    }
+
     fn handle_rack_mouse(
         &mut self,
         world: &mut WorldState,
@@ -1799,6 +1887,57 @@ impl AppState {
     }
 
     pub fn handle_mouse(&mut self, world: &mut WorldState, event: MouseEvent) {
+        if matches!(self.mode, AppMode::CustomerInspect) {
+            let contains = |rect: Rect| {
+                event.column >= rect.x
+                    && event.column < rect.right()
+                    && event.row >= rect.y
+                    && event.row < rect.bottom()
+            };
+            if let Some(quick) = self.customer.quick_cable.as_mut() {
+                if quick.external_picker_open
+                    && event.kind == MouseEventKind::Down(MouseButton::Left)
+                    && quick.hitboxes.picker_back.is_some_and(contains)
+                {
+                    self.customer.quick_cable = None;
+                } else {
+                    quick.handle_mouse(world, event);
+                }
+                return;
+            }
+            if matches!(
+                event.kind,
+                MouseEventKind::Moved | MouseEventKind::Down(MouseButton::Left)
+            ) {
+                if let Some((index, _)) = self
+                    .customer
+                    .port_rects
+                    .iter()
+                    .find(|(_, rect)| contains(*rect))
+                {
+                    self.customer.selected_port = *index;
+                } else if event.kind == MouseEventKind::Down(MouseButton::Left) {
+                    if let Some((code, _)) = self
+                        .customer
+                        .action_rects
+                        .iter()
+                        .find(|(_, rect)| contains(*rect))
+                    {
+                        self.handle_key(world, KeyEvent::new(*code, KeyModifiers::NONE));
+                    }
+                }
+            } else if self.customer.port_list_rect.is_some_and(contains) {
+                let code = match event.kind {
+                    MouseEventKind::ScrollUp => Some(KeyCode::Up),
+                    MouseEventKind::ScrollDown => Some(KeyCode::Down),
+                    _ => None,
+                };
+                if let Some(code) = code {
+                    self.handle_key(world, KeyEvent::new(code, KeyModifiers::NONE));
+                }
+            }
+            return;
+        }
         if let AppMode::Inspect {
             rack_id,
             mut selected_node_index,

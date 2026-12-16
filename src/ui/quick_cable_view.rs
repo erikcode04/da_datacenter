@@ -2,7 +2,7 @@ use crate::{
     app::quick_cable::{
         CABLE_TYPES, QuickCableHitboxes, QuickCableState, device_name, device_ports,
     },
-    sim::{CableError, DeviceId, RackSlot, WorldState},
+    sim::{CableError, RackSlot, WorldState},
 };
 use ratatui::{
     Frame,
@@ -25,8 +25,11 @@ fn keep_visible(index: usize, len: usize, visible: usize, offset: &mut usize) {
 
 pub fn render(frame: &mut Frame, area: Rect, world: &WorldState, state: &mut QuickCableState) {
     state.hitboxes = QuickCableHitboxes::default();
-    let source_name =
-        device_name(world, DeviceId::Switch(state.source_switch_id)).unwrap_or("Okänd switch");
+    if state.external_picker_open {
+        super::external_rack_picker::render(frame, area, world, state);
+        return;
+    }
+    let source_name = device_name(world, state.source_port_id.owner).unwrap_or("Okänd källa");
     let source_port = world
         .port(state.source_port_id)
         .map_or("?", |port| port.name.as_str());
@@ -38,10 +41,16 @@ pub fn render(frame: &mut Frame, area: Rect, world: &WorldState, state: &mut Qui
     let inner = block.inner(area);
     frame.render_widget(block, area);
     let [header, body] = Layout::vertical([Constraint::Length(1), Constraint::Min(0)]).areas(inner);
-    let [prev, rack, next, next_source] = Layout::horizontal([
+    let external_label = if header.width >= 70 {
+        "[X] Koppla till extern"
+    } else {
+        "[X] Extern"
+    };
+    let [prev, rack, next, external, next_source] = Layout::horizontal([
         Constraint::Length(7),
         Constraint::Min(5),
         Constraint::Length(7),
+        Constraint::Length(external_label.chars().count() as u16),
         Constraint::Length(23),
     ])
     .areas(header);
@@ -57,9 +66,30 @@ pub fn render(frame: &mut Frame, area: Rect, world: &WorldState, state: &mut Qui
         rack,
     );
     frame.render_widget(Paragraph::new("[E >]"), next);
-    frame.render_widget(Paragraph::new("[Tab] Nästa lediga port"), next_source);
+    frame.render_widget(
+        Paragraph::new(external_label).style(
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        ),
+        external,
+    );
+    frame.render_widget(
+        Paragraph::new(
+            if matches!(
+                state.source_port_id.owner,
+                crate::sim::DeviceId::Customer(_)
+            ) {
+                "Kundporten är låst"
+            } else {
+                "[Tab] Nästa lediga port"
+            },
+        ),
+        next_source,
+    );
     state.hitboxes.previous_rack = Some(prev);
     state.hitboxes.next_rack = Some(next);
+    state.hitboxes.external_button = Some(external);
     state.hitboxes.next_source = Some(next_source);
 
     let [rack_area, right] =

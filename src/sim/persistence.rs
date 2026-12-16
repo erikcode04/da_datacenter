@@ -189,6 +189,46 @@ mod tests {
     use crate::sim::SparePart;
 
     #[test]
+    fn legacy_single_customer_port_loads_and_round_trips() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder = std::env::temp_dir().join(format!(
+            "dwarf-rack-customer-{}-{unique}",
+            std::process::id()
+        ));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("save.json");
+        let world = WorldState::demo();
+        let mut save = serde_json::to_value(&world).unwrap();
+        let demarc = save["customer_demarc"].as_object_mut().unwrap();
+        let ports = demarc.remove("ports").unwrap();
+        demarc.insert("port".into(), ports[0].clone());
+        let contract = save["contracts"][0].as_object_mut().unwrap();
+        for field in ["target_port_name", "customer_ip_cidr", "gateway_ip"] {
+            contract.remove(field);
+        }
+        fs::write(&path, serde_json::to_vec(&save).unwrap()).unwrap();
+        let loaded = WorldState::load_from_path(&path).unwrap();
+        assert_eq!(loaded.customer_demarc.as_ref().unwrap().ports.len(), 1);
+        assert_eq!(
+            loaded.customer_demarc.as_ref().unwrap().ports[0].id,
+            world.customer_demarc.as_ref().unwrap().ports[0].id
+        );
+        assert_eq!(loaded.contracts[0].target_port_name, None);
+        assert!(loaded.contracts[0].customer_ip_cidr.is_empty());
+        assert_eq!(loaded.contracts[0].gateway_ip, None);
+        let round_trip: WorldState =
+            serde_json::from_value(serde_json::to_value(&loaded).unwrap()).unwrap();
+        assert_eq!(round_trip.customer_demarc.unwrap().ports.len(), 1);
+        save["customer_demarc"]["ports"] = ports;
+        assert!(serde_json::from_value::<WorldState>(save).is_err());
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
     fn legacy_rack_pad_tile_loads_as_floor() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
