@@ -136,6 +136,8 @@ pub enum CableError {
     IdExhausted,
     #[error("topologin tillåter inte denna anslutning")]
     InvalidTopology,
+    #[error("{0}")]
+    LinkMismatch(#[from] LinkError),
 }
 
 pub fn validate_connection(
@@ -292,10 +294,18 @@ pub fn link_compatibility(
     a: &NetworkPort,
     b: &NetworkPort,
 ) -> Result<u32, LinkError> {
+    cable_type_compatibility(cable.cable_type, a, b)
+}
+
+pub fn cable_type_compatibility(
+    cable_type: CableType,
+    a: &NetworkPort,
+    b: &NetworkPort,
+) -> Result<u32, LinkError> {
     if a.form_factor != b.form_factor {
         return Err(LinkError::PortMismatch);
     }
-    match cable.cable_type {
+    match cable_type {
         CableType::Cat6A => Ok(10),
         CableType::DacTwinax => Ok(25),
         CableType::MmfOm4 | CableType::SmfOs2 | CableType::MpoTrunk => {
@@ -307,7 +317,7 @@ pub fn link_compatibility(
                 .transceiver
                 .as_ref()
                 .ok_or(LinkError::MissingTransceiver)?;
-            let media = if cable.cable_type == CableType::SmfOs2 {
+            let media = if cable_type == CableType::SmfOs2 {
                 FiberMode::SingleMode
             } else {
                 FiberMode::MultiMode

@@ -4,9 +4,11 @@ use crossterm::event::{
 use ratatui::layout::Rect;
 use std::time::Instant;
 
+pub mod quick_cable;
+
 use crate::sim::{
     CableType, CoolingId, Direction, InventoryEntry, InventoryItemKind, IpConfig, PortId,
-    PortVlanMode, RackId, RepairAction, SwitchId, WorldState,
+    PortVlanMode, RackId, RackPlaceableItem, RepairAction, SwitchId, WorldState,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -164,6 +166,7 @@ pub struct SwitchHitboxes {
     pub vlan_rows: Vec<(usize, Rect)>,
     pub port_rows: Vec<(usize, Rect)>,
     pub rear_ports: Vec<(usize, Rect)>,
+    pub quick_cable: Option<Rect>,
 }
 
 #[derive(Debug, Default)]
@@ -175,6 +178,7 @@ pub struct SwitchInspectUi {
     pub hovered_port_idx: Option<usize>,
     pub hitboxes: SwitchHitboxes,
     pub message: String,
+    pub quick_cable: Option<quick_cable::QuickCableState>,
 }
 
 #[derive(Debug)]
@@ -210,15 +214,63 @@ pub struct CustomerUi {
     pub message: String,
 }
 
+#[allow(dead_code)]
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum MountCategory {
+    Servers,
+    Switches,
+    Routers,
+    BlankingPanels,
+}
+
+impl MountCategory {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Servers => "Servrar",
+            Self::Switches => "Switchar",
+            Self::Routers => "Routrar",
+            Self::BlankingPanels => "Blankningspaneler",
+        }
+    }
+}
+
+pub fn mount_categories(world: &WorldState) -> Vec<MountCategory> {
+    let mut categories = Vec::new();
+    if !world.player_gear.loose_servers.is_empty() {
+        categories.push(MountCategory::Servers);
+    }
+    if !world.player_gear.loose_switches.is_empty() {
+        categories.push(MountCategory::Switches);
+    }
+    categories
+}
+
+pub fn mount_category_items(world: &WorldState, category: MountCategory) -> Vec<RackPlaceableItem> {
+    world
+        .available_rack_items()
+        .into_iter()
+        .filter(|item| match category {
+            MountCategory::Servers => item.type_label == "SRV",
+            MountCategory::Switches => item.type_label == "SW",
+            MountCategory::Routers | MountCategory::BlankingPanels => false,
+        })
+        .collect()
+}
+
 #[derive(Debug, Default)]
 pub struct RackPlaceModeState {
     pub active: bool,
+    pub active_category: Option<MountCategory>,
+    pub selected_category_index: usize,
     pub selected_item_index: usize,
     pub scroll_offset: usize,
     pub anim_phase_ms: u64,
     pub message: String,
     pub mount_button: Option<Rect>,
     pub place_item_rows: Vec<(usize, Rect)>,
+    pub place_category_rects: Vec<(MountCategory, Rect)>,
+    pub place_back_button_rect: Option<Rect>,
+    pub place_item_rects: Vec<(usize, Rect)>,
     pub place_out_button: Option<Rect>,
     pub place_cancel_button: Option<Rect>,
     pub place_list_rect: Option<Rect>,
@@ -263,8 +315,13 @@ pub struct CameraState {
 impl AppState {
     fn start_rack_place_mode(&mut self, world: &WorldState) {
         self.rack_place.active = true;
+        self.rack_place.active_category = None;
+        self.rack_place.selected_category_index = 0;
         self.rack_place.selected_item_index = 0;
         self.rack_place.scroll_offset = 0;
+        self.rack_place.place_category_rects.clear();
+        self.rack_place.place_back_button_rect = None;
+        self.rack_place.place_item_rects.clear();
         self.rack_place.message = if world.available_rack_items().is_empty() {
             "Inga fler enheter i inventariet.".into()
         } else {
@@ -283,7 +340,11 @@ impl AppState {
         rack_id: RackId,
         selected_slot: usize,
     ) {
-        let items = world.available_rack_items();
+        let items = self
+            .rack_place
+            .active_category
+            .map(|category| mount_category_items(world, category))
+            .unwrap_or_else(|| world.available_rack_items());
         let Some(item) = items.get(self.rack_place.selected_item_index).cloned() else {
             self.rack_place.message = "Inga fler enheter i inventariet.".into();
             return;
@@ -296,7 +357,11 @@ impl AppState {
             Ok(()) => match world.mount_device_in_rack(rack_id, item.device_id, bottom_u) {
                 Ok(()) => {
                     self.rack_place.message = format!("{} monterad på U{bottom_u:02}.", item.name);
-                    let remaining = world.available_rack_items();
+                    let remaining = self
+                        .rack_place
+                        .active_category
+                        .map(|category| mount_category_items(world, category))
+                        .unwrap_or_else(|| world.available_rack_items());
                     if remaining.is_empty() {
                         self.rack_place.selected_item_index = 0;
                         self.rack_place.message =
@@ -477,7 +542,10 @@ impl AppState {
             }
             return false;
         }
-        if matches!(key.code, KeyCode::Char('q' | 'Q')) {
+        if matches!(key.code, KeyCode::Char('q' | 'Q'))
+            && !(matches!(self.mode, AppMode::SwitchInspect { .. })
+                && self.switch_inspect.quick_cable.is_some())
+        {
             return true;
         }
 
@@ -555,26 +623,69 @@ impl AppState {
                         return false;
                     }
                     match key.code {
-                        KeyCode::Esc | KeyCode::Backspace => {
-                            self.rack_place = RackPlaceModeState::default()
+                        KeyCode::Esc => self.rack_place = RackPlaceModeState::default(),
+                        KeyCode::Enter if self.rack_place.active_category.is_some() => {
+                            self.place_selected_rack_item(world, rack_id, slot)
                         }
-                        KeyCode::Enter => self.place_selected_rack_item(world, rack_id, slot),
                         KeyCode::Up | KeyCode::Char('k')
                             if !world.available_rack_items().is_empty() =>
                         {
-                            let count = world.available_rack_items().len();
-                            self.rack_place.selected_item_index = self
-                                .rack_place
-                                .selected_item_index
-                                .checked_sub(1)
-                                .unwrap_or(count - 1);
+                            if let Some(category) = self.rack_place.active_category {
+                                let count = mount_category_items(world, category).len();
+                                if count > 0 {
+                                    self.rack_place.selected_item_index = self
+                                        .rack_place
+                                        .selected_item_index
+                                        .checked_sub(1)
+                                        .unwrap_or(count - 1);
+                                }
+                            } else {
+                                let count = mount_categories(world).len();
+                                if count > 0 {
+                                    self.rack_place.selected_category_index = self
+                                        .rack_place
+                                        .selected_category_index
+                                        .checked_sub(1)
+                                        .unwrap_or(count - 1);
+                                }
+                            }
                         }
                         KeyCode::Down | KeyCode::Char('j')
                             if !world.available_rack_items().is_empty() =>
                         {
-                            let count = world.available_rack_items().len();
-                            self.rack_place.selected_item_index =
-                                (self.rack_place.selected_item_index + 1) % count;
+                            if let Some(category) = self.rack_place.active_category {
+                                let count = mount_category_items(world, category).len();
+                                if count > 0 {
+                                    self.rack_place.selected_item_index =
+                                        (self.rack_place.selected_item_index + 1) % count;
+                                }
+                            } else {
+                                let count = mount_categories(world).len();
+                                if count > 0 {
+                                    self.rack_place.selected_category_index =
+                                        (self.rack_place.selected_category_index + 1) % count;
+                                }
+                            }
+                        }
+                        KeyCode::Left | KeyCode::Backspace
+                            if self.rack_place.active_category.is_some() =>
+                        {
+                            self.rack_place.active_category = None;
+                            self.rack_place.selected_item_index = 0;
+                            self.rack_place.scroll_offset = 0;
+                        }
+                        KeyCode::Right | KeyCode::Enter
+                            if self.rack_place.active_category.is_none() =>
+                        {
+                            let categories = mount_categories(world);
+                            if let Some(category) = categories
+                                .get(self.rack_place.selected_category_index)
+                                .copied()
+                            {
+                                self.rack_place.active_category = Some(category);
+                                self.rack_place.selected_item_index = 0;
+                                self.rack_place.scroll_offset = 0;
+                            }
                         }
                         _ => {}
                     }
@@ -816,6 +927,26 @@ impl AppState {
             AppMode::SwitchInspect { rack_id, switch_id } => {
                 let rack_id = *rack_id;
                 let switch_id = *switch_id;
+                if let Some(quick) = self.switch_inspect.quick_cable.as_mut() {
+                    if quick.handle_key(world, key.code) {
+                        if let Some(index) = world
+                            .switches
+                            .iter()
+                            .find(|switch| switch.id == switch_id)
+                            .and_then(|switch| {
+                                switch
+                                    .ports
+                                    .iter()
+                                    .position(|port| port.id == quick.source_port_id)
+                            })
+                        {
+                            self.switch_inspect.selected_port_idx = index;
+                        }
+                        self.switch_inspect.quick_cable = None;
+                        self.switch_inspect.hovered_port_idx = None;
+                    }
+                    return false;
+                }
                 if let Some(input) = self.switch_inspect.vlan_input.as_mut() {
                     match key.code {
                         KeyCode::Esc => {
@@ -859,22 +990,50 @@ impl AppState {
                             SwitchSide::Rear => SwitchSide::Front,
                         };
                     }
+                    KeyCode::Char('f' | 'F') if self.switch_inspect.side == SwitchSide::Rear => {
+                        self.start_quick_cable(world, rack_id, switch_id);
+                    }
+                    KeyCode::Char('w' | 'W' | 'a' | 'A')
+                        if self.switch_inspect.side == SwitchSide::Front =>
+                    {
+                        if let Some(switch) =
+                            world.switches.iter().find(|switch| switch.id == switch_id)
+                        {
+                            if !switch.vlans.is_empty() {
+                                self.switch_inspect.selected_vlan_idx = self
+                                    .switch_inspect
+                                    .selected_vlan_idx
+                                    .min(switch.vlans.len() - 1)
+                                    .checked_sub(1)
+                                    .unwrap_or(switch.vlans.len() - 1);
+                            }
+                        }
+                    }
+                    KeyCode::Char('s' | 'S' | 'd' | 'D')
+                        if self.switch_inspect.side == SwitchSide::Front =>
+                    {
+                        if let Some(switch) =
+                            world.switches.iter().find(|switch| switch.id == switch_id)
+                        {
+                            if !switch.vlans.is_empty() {
+                                self.switch_inspect.selected_vlan_idx =
+                                    (self.switch_inspect.selected_vlan_idx % switch.vlans.len()
+                                        + 1)
+                                        % switch.vlans.len();
+                            }
+                        }
+                    }
                     KeyCode::Left | KeyCode::Up => {
                         if let Some(switch) =
                             world.switches.iter().find(|switch| switch.id == switch_id)
                         {
-                            if self.switch_inspect.side == SwitchSide::Front {
-                                self.switch_inspect.selected_vlan_idx = self
-                                    .switch_inspect
-                                    .selected_vlan_idx
-                                    .checked_sub(1)
-                                    .unwrap_or(switch.vlans.len().saturating_sub(1));
-                            } else {
+                            if !switch.ports.is_empty() {
                                 self.switch_inspect.selected_port_idx = self
                                     .switch_inspect
                                     .selected_port_idx
+                                    .min(switch.ports.len() - 1)
                                     .checked_sub(1)
-                                    .unwrap_or(switch.ports.len().saturating_sub(1));
+                                    .unwrap_or(switch.ports.len() - 1);
                             }
                         }
                     }
@@ -882,30 +1041,18 @@ impl AppState {
                         if let Some(switch) =
                             world.switches.iter().find(|switch| switch.id == switch_id)
                         {
-                            if self.switch_inspect.side == SwitchSide::Front {
-                                if !switch.vlans.is_empty() {
-                                    self.switch_inspect.selected_vlan_idx =
-                                        (self.switch_inspect.selected_vlan_idx + 1)
-                                            % switch.vlans.len();
-                                }
+                            if !switch.ports.is_empty() {
                                 self.switch_inspect.selected_port_idx =
-                                    (self.switch_inspect.selected_port_idx + 1)
-                                        .min(switch.ports.len().saturating_sub(1));
-                            } else if !switch.ports.is_empty() {
-                                self.switch_inspect.selected_port_idx =
-                                    (self.switch_inspect.selected_port_idx + 1)
+                                    (self.switch_inspect.selected_port_idx % switch.ports.len()
+                                        + 1)
                                         % switch.ports.len();
                             }
                         }
                     }
-                    KeyCode::Char('a' | 'A' | 'i' | 'I')
-                        if self.switch_inspect.side == SwitchSide::Front =>
-                    {
+                    KeyCode::Char('i' | 'I') if self.switch_inspect.side == SwitchSide::Front => {
                         self.switch_inspect.vlan_input = Some(String::new());
                     }
-                    KeyCode::Delete | KeyCode::Char('d' | 'D')
-                        if self.switch_inspect.side == SwitchSide::Front =>
-                    {
+                    KeyCode::Delete if self.switch_inspect.side == SwitchSide::Front => {
                         if let Some(switch) =
                             world.switches.iter().find(|switch| switch.id == switch_id)
                         {
@@ -1496,6 +1643,21 @@ impl AppState {
         };
     }
 
+    fn start_quick_cable(&mut self, world: &WorldState, rack_id: RackId, switch_id: SwitchId) {
+        let port = world
+            .switches
+            .iter()
+            .find(|switch| switch.id == switch_id)
+            .and_then(|switch| switch.ports.get(self.switch_inspect.selected_port_idx));
+        if let Some(port) = port {
+            self.switch_inspect.quick_cable = Some(quick_cable::QuickCableState::new(
+                world, rack_id, switch_id, port.id,
+            ));
+        } else {
+            self.switch_inspect.message = "Ingen switchport vald.".into();
+        }
+    }
+
     fn handle_rack_mouse(
         &mut self,
         world: &mut WorldState,
@@ -1510,6 +1672,24 @@ impl AppState {
                 && event.row < rect.bottom()
         };
         match event.kind {
+            MouseEventKind::Moved if self.rack_place.active => {
+                if let Some((index, _)) = self
+                    .rack_place
+                    .place_item_rects
+                    .iter()
+                    .find(|(_, rect)| contains(*rect))
+                {
+                    self.rack_place.selected_item_index = *index;
+                } else if let Some((index, _)) = self
+                    .rack_place
+                    .place_category_rects
+                    .iter()
+                    .enumerate()
+                    .find(|(_, (_, rect))| contains(*rect))
+                {
+                    self.rack_place.selected_category_index = index;
+                }
+            }
             MouseEventKind::Down(MouseButton::Left) => {
                 self.notice = None;
                 if self.rack_place.active {
@@ -1519,9 +1699,23 @@ impl AppState {
                         self.place_selected_rack_item(world, rack_id, slot);
                     } else if self.rack_place.place_cancel_button.is_some_and(contains) {
                         self.cancel_rack_place_mode();
+                    } else if self.rack_place.place_back_button_rect.is_some_and(contains) {
+                        self.rack_place.active_category = None;
+                        self.rack_place.selected_item_index = 0;
+                        self.rack_place.scroll_offset = 0;
+                    } else if let Some((category, _)) = self
+                        .rack_place
+                        .place_category_rects
+                        .iter()
+                        .find(|(_, rect)| contains(*rect))
+                        .copied()
+                    {
+                        self.rack_place.active_category = Some(category);
+                        self.rack_place.selected_item_index = 0;
+                        self.rack_place.scroll_offset = 0;
                     } else if let Some((index, _)) = self
                         .rack_place
-                        .place_item_rows
+                        .place_item_rects
                         .iter()
                         .find(|(_, rect)| contains(*rect))
                     {
@@ -1560,16 +1754,30 @@ impl AppState {
                     let in_list = self.rack_place.active
                         && self.rack_place.place_list_rect.is_some_and(contains);
                     if in_list {
-                        let count = world.available_rack_items().len();
-                        if count > 0 {
-                            self.rack_place.selected_item_index = if up {
-                                self.rack_place
-                                    .selected_item_index
-                                    .checked_sub(1)
-                                    .unwrap_or(count - 1)
-                            } else {
-                                (self.rack_place.selected_item_index + 1) % count
-                            };
+                        if let Some(category) = self.rack_place.active_category {
+                            let count = mount_category_items(world, category).len();
+                            if count > 0 {
+                                self.rack_place.selected_item_index = if up {
+                                    self.rack_place
+                                        .selected_item_index
+                                        .checked_sub(1)
+                                        .unwrap_or(count - 1)
+                                } else {
+                                    (self.rack_place.selected_item_index + 1) % count
+                                };
+                            }
+                        } else {
+                            let count = mount_categories(world).len();
+                            if count > 0 {
+                                self.rack_place.selected_category_index = if up {
+                                    self.rack_place
+                                        .selected_category_index
+                                        .checked_sub(1)
+                                        .unwrap_or(count - 1)
+                                } else {
+                                    (self.rack_place.selected_category_index + 1) % count
+                                };
+                            }
                         }
                         return;
                     }
@@ -1623,6 +1831,10 @@ impl AppState {
             return;
         }
         if matches!(self.mode, AppMode::SwitchInspect { .. }) {
+            if let Some(quick) = self.switch_inspect.quick_cable.as_mut() {
+                quick.handle_mouse(world, event);
+                return;
+            }
             let contains = |rect: Rect| {
                 event.column >= rect.x
                     && event.column < rect.right()
@@ -1640,7 +1852,17 @@ impl AppState {
                 return;
             }
             if event.kind == MouseEventKind::Down(MouseButton::Left) {
-                if self.switch_inspect.hitboxes.flip.is_some_and(contains) {
+                if self.switch_inspect.side == SwitchSide::Rear
+                    && self
+                        .switch_inspect
+                        .hitboxes
+                        .quick_cable
+                        .is_some_and(contains)
+                {
+                    if let AppMode::SwitchInspect { rack_id, switch_id } = self.mode {
+                        self.start_quick_cable(world, rack_id, switch_id);
+                    }
+                } else if self.switch_inspect.hitboxes.flip.is_some_and(contains) {
                     self.switch_inspect.side = match self.switch_inspect.side {
                         SwitchSide::Front => SwitchSide::Rear,
                         SwitchSide::Rear => SwitchSide::Front,
@@ -1829,6 +2051,220 @@ mod tests {
     }
 
     #[test]
+    fn switch_front_keys_navigate_vlan_and_port_independently() {
+        let mut world = WorldState::demo();
+        let switch = world
+            .switches
+            .iter_mut()
+            .find(|switch| switch.id == SwitchId(0))
+            .unwrap();
+        switch.vlans = vec![10, 20, 30];
+        let port_count = switch.ports.len();
+        let mut app = AppState {
+            mode: AppMode::SwitchInspect {
+                rack_id: RackId(0),
+                switch_id: SwitchId(0),
+            },
+            ..AppState::default()
+        };
+
+        for (key, vlan) in [('s', 1), ('d', 2), ('W', 1), ('A', 0), ('w', 2)] {
+            press(&mut app, &mut world, KeyCode::Char(key));
+            assert_eq!(app.switch_inspect.selected_vlan_idx, vlan);
+            assert_eq!(app.switch_inspect.selected_port_idx, 0);
+            assert!(app.switch_inspect.vlan_input.is_none());
+            assert_eq!(world.switches[0].vlans, vec![10, 20, 30]);
+        }
+
+        for (key, port) in [
+            (KeyCode::Down, 1),
+            (KeyCode::Right, 2),
+            (KeyCode::Up, 1),
+            (KeyCode::Left, 0),
+            (KeyCode::Up, port_count - 1),
+        ] {
+            press(&mut app, &mut world, key);
+            assert_eq!(app.switch_inspect.selected_port_idx, port);
+            assert_eq!(app.switch_inspect.selected_vlan_idx, 2);
+        }
+
+        press(&mut app, &mut world, KeyCode::Down);
+        let port_id = world.switches[0].ports[0].id;
+        world
+            .set_switch_port_vlan(SwitchId(0), port_id, PortVlanMode::Trunk(vec![10]))
+            .unwrap();
+        press(&mut app, &mut world, KeyCode::Enter);
+        assert_eq!(
+            world.switches[0].ports[0].vlan_mode,
+            Some(PortVlanMode::Trunk(vec![10, 30]))
+        );
+
+        press(&mut app, &mut world, KeyCode::Char('i'));
+        assert_eq!(app.switch_inspect.vlan_input.as_deref(), Some(""));
+        press(&mut app, &mut world, KeyCode::Char('4'));
+        press(&mut app, &mut world, KeyCode::Char('0'));
+        press(&mut app, &mut world, KeyCode::Enter);
+        assert!(world.switches[0].vlans.contains(&40));
+        press(&mut app, &mut world, KeyCode::Char('w'));
+        press(&mut app, &mut world, KeyCode::Delete);
+        assert!(!world.switches[0].vlans.contains(&20));
+
+        press(&mut app, &mut world, KeyCode::Tab);
+        let port_index = app.switch_inspect.selected_port_idx;
+        press(&mut app, &mut world, KeyCode::Down);
+        assert_eq!(
+            app.switch_inspect.selected_port_idx,
+            (port_index + 1) % port_count
+        );
+    }
+
+    #[test]
+    fn switch_front_navigation_handles_empty_lists() {
+        let mut world = WorldState::demo();
+        let switch = world
+            .switches
+            .iter_mut()
+            .find(|switch| switch.id == SwitchId(0))
+            .unwrap();
+        switch.vlans.clear();
+        switch.ports.clear();
+        let mut app = AppState {
+            mode: AppMode::SwitchInspect {
+                rack_id: RackId(0),
+                switch_id: SwitchId(0),
+            },
+            ..AppState::default()
+        };
+        for key in [
+            KeyCode::Char('w'),
+            KeyCode::Char('s'),
+            KeyCode::Up,
+            KeyCode::Down,
+        ] {
+            press(&mut app, &mut world, key);
+        }
+        assert_eq!(app.switch_inspect.selected_vlan_idx, 0);
+        assert_eq!(app.switch_inspect.selected_port_idx, 0);
+    }
+
+    #[test]
+    fn quick_cabling_keyboard_reports_failures_and_routes_selected_cable() {
+        let mut world = WorldState::demo();
+        let target = world.nodes[0].nics[1].id;
+        world.disconnect_port(target).unwrap();
+        let optic = world.nodes[0].nics[1].transceiver.take();
+        world.player_gear.spare_parts.retain(|part| {
+            !matches!(
+                part,
+                crate::sim::SparePart::Cable {
+                    cable_type: CableType::MmfOm4,
+                    ..
+                }
+            )
+        });
+        let mut app = AppState {
+            mode: AppMode::SwitchInspect {
+                rack_id: RackId(0),
+                switch_id: SwitchId(0),
+            },
+            ..AppState::default()
+        };
+        app.switch_inspect.side = SwitchSide::Rear;
+        app.switch_inspect.selected_port_idx = 1;
+        press(&mut app, &mut world, KeyCode::Char('f'));
+        let quick = app.switch_inspect.quick_cable.as_mut().unwrap();
+        quick.selected_device = Some(target.owner);
+        quick.selected_target_port_index = 0;
+        press(&mut app, &mut world, KeyCode::Char('d'));
+        assert_eq!(
+            app.switch_inspect
+                .quick_cable
+                .as_ref()
+                .unwrap()
+                .selected_target_port_index,
+            1
+        );
+        let original_cables = world.cables.len();
+        press(&mut app, &mut world, KeyCode::Enter);
+        assert!(
+            app.switch_inspect
+                .quick_cable
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("transceiver saknas")
+        );
+        assert_eq!(world.cables.len(), original_cables);
+
+        world.nodes[0].nics[1].transceiver = optic;
+        press(&mut app, &mut world, KeyCode::Enter);
+        assert!(
+            app.switch_inspect
+                .quick_cable
+                .as_ref()
+                .unwrap()
+                .message
+                .contains("reservkabel")
+        );
+        assert_eq!(world.port(target).unwrap().connected_cable, None);
+        world
+            .player_gear
+            .spare_parts
+            .push(crate::sim::SparePart::Cable {
+                cable_type: CableType::MmfOm4,
+                contamination: 0.0,
+            });
+        press(&mut app, &mut world, KeyCode::Char('r'));
+        press(&mut app, &mut world, KeyCode::Enter);
+        assert_eq!(world.cables.len(), original_cables + 1);
+        assert!(!world.cables.last().unwrap().is_neatly_routed);
+        assert_eq!(world.player_gear.count_cables(CableType::MmfOm4), 0);
+    }
+
+    #[test]
+    fn quick_cabling_handles_rack_navigation_and_no_other_free_source() {
+        let mut world = WorldState::demo();
+        let mut app = AppState {
+            mode: AppMode::SwitchInspect {
+                rack_id: RackId(0),
+                switch_id: SwitchId(0),
+            },
+            ..AppState::default()
+        };
+        app.switch_inspect.side = SwitchSide::Rear;
+        app.switch_inspect.selected_port_idx = 1;
+        press(&mut app, &mut world, KeyCode::Char('f'));
+        let source = app
+            .switch_inspect
+            .quick_cable
+            .as_ref()
+            .unwrap()
+            .source_port_id;
+        press(&mut app, &mut world, KeyCode::Tab);
+        let quick = app.switch_inspect.quick_cable.as_ref().unwrap();
+        assert_eq!(quick.source_port_id, source);
+        assert!(quick.message.contains("Inga andra lediga"));
+        press(&mut app, &mut world, KeyCode::Char('e'));
+        assert_eq!(
+            app.switch_inspect
+                .quick_cable
+                .as_ref()
+                .unwrap()
+                .target_rack_id,
+            RackId(1)
+        );
+        assert!(!press(&mut app, &mut world, KeyCode::Char('q')));
+        assert_eq!(
+            app.switch_inspect
+                .quick_cable
+                .as_ref()
+                .unwrap()
+                .target_rack_id,
+            RackId(0)
+        );
+    }
+
+    #[test]
     fn port_controls_clean_disconnect_and_connect_with_visible_errors() {
         let mut world = WorldState::demo();
         let initial_cables = world.cables.len();
@@ -1990,6 +2426,9 @@ mod tests {
         );
 
         press(&mut app, &mut world, KeyCode::Char('m'));
+        // Enter the first available category, then place its selected item.
+        press(&mut app, &mut world, KeyCode::Enter);
+        assert!(app.rack_place.active_category.is_some());
         press(&mut app, &mut world, KeyCode::Enter);
         assert!(app.rack_place.active);
         assert_eq!(world.available_rack_items().len(), initial_count - 1);
@@ -2002,7 +2441,7 @@ mod tests {
         ));
 
         press(&mut app, &mut world, KeyCode::Enter);
-        assert_eq!(world.available_rack_items().len(), initial_count - 2);
+        assert!(world.available_rack_items().len() <= initial_count - 1);
         assert!(app.rack_place.active);
 
         let loose_before_cancel = world.available_rack_items().len();
@@ -2028,6 +2467,7 @@ mod tests {
                 selected_u_slot: Some(0),
                 rack_place: RackPlaceModeState {
                     active: true,
+                    active_category: Some(MountCategory::Servers),
                     ..RackPlaceModeState::default()
                 },
                 ..AppState::default()

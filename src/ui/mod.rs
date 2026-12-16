@@ -5,6 +5,7 @@ mod inventory_view;
 pub mod item_sprites;
 mod layout;
 mod network_view;
+mod quick_cable_view;
 mod rack_view;
 mod repair_view;
 mod server_view;
@@ -32,7 +33,7 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
                 .direction(Direction::Vertical)
                 .constraints([Constraint::Min(0), Constraint::Length(1)])
                 .areas(frame.area());
-            let areas = layout::split(dashboard);
+            let areas = layout::split(dashboard, app.rack_place.active);
             let slot = crate::app::resolve_u_slot(
                 world,
                 rack_id,
@@ -85,14 +86,20 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
             selected_node_index,
             &mut app.server,
         ),
-        AppMode::SwitchInspect { rack_id, switch_id } => switch_view::render(
-            frame,
-            frame.area(),
-            world,
-            rack_id,
-            switch_id,
-            &mut app.switch_inspect,
-        ),
+        AppMode::SwitchInspect { rack_id, switch_id } => {
+            if let Some(quick) = app.switch_inspect.quick_cable.as_mut() {
+                quick_cable_view::render(frame, frame.area(), world, quick);
+            } else {
+                switch_view::render(
+                    frame,
+                    frame.area(),
+                    world,
+                    rack_id,
+                    switch_id,
+                    &mut app.switch_inspect,
+                );
+            }
+        }
         AppMode::CustomerInspect => {
             customer_view::render(frame, frame.area(), world, &app.customer);
         }
@@ -462,6 +469,289 @@ mod tests {
         assert_eq!(app.inventory_selected, index);
         assert_eq!(app.inventory_scroll, scroll);
         assert!(screen(&terminal).contains("Antal: x"));
+    }
+
+    #[test]
+    fn rack_mount_switch_preview_shows_inventory_sprite_and_hovered_item() {
+        use crate::{
+            app::{MountCategory, RackPlaceModeState},
+            sim::{InventoryItemKind, SwitchId},
+            ui::item_sprites::{render_sprite_lines, sprite_for_item},
+        };
+        use crossterm::event::{KeyModifiers, MouseEvent, MouseEventKind};
+        use ratatui::{style::Color, widgets::Paragraph};
+
+        let mut world = WorldState::demo();
+        world.player_gear.loose_switches[0].hostname = "TEST-SW-A".into();
+        let mut second = world.player_gear.loose_switches[0].clone();
+        second.id = SwitchId(999);
+        second.hostname = "TEST-SW-B".into();
+        world.player_gear.loose_switches.push(second);
+
+        let mut app = AppState {
+            mode: AppMode::Inspect {
+                rack_id: RackId(1),
+                selected_node_index: 0,
+            },
+            selected_u_slot: Some(0),
+            rack_place: RackPlaceModeState {
+                active: true,
+                active_category: Some(MountCategory::Switches),
+                ..RackPlaceModeState::default()
+            },
+            ..AppState::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("1U • TEST-SW-A"));
+
+        let inspect = layout::split(Rect::new(0, 0, 120, 39), true).inspect;
+        let sprite_x = inspect.right() - 1 - 20 + 2;
+        let sprite_y = inspect.y + 2;
+        let mut reference = Terminal::new(TestBackend::new(16, 8)).unwrap();
+        reference
+            .draw(|frame| {
+                frame.render_widget(
+                    Paragraph::new(render_sprite_lines(
+                        &sprite_for_item(InventoryItemKind::LooseSwitch),
+                        Color::Rgb(26, 30, 40),
+                    )),
+                    frame.area(),
+                );
+            })
+            .unwrap();
+        for y in 0..8 {
+            for x in 0..16 {
+                assert_eq!(
+                    terminal.backend().buffer()[(sprite_x + x, sprite_y + y)],
+                    reference.backend().buffer()[(x, y)]
+                );
+            }
+        }
+
+        let rect = app.rack_place.place_item_rects[1].1;
+        app.handle_mouse(
+            &mut world,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: rect.x,
+                row: rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert_eq!(app.rack_place.selected_item_index, 1);
+        assert!(screen(&terminal).contains("1U • TEST-SW-B"));
+        assert!(screen(&terminal).contains("[PREVIEW] TEST-SW-B"));
+
+        let mut narrow = Terminal::new(TestBackend::new(80, 40)).unwrap();
+        narrow.draw(|frame| draw(frame, &world, &mut app)).unwrap();
+        assert!(!screen(&narrow).contains("FÖRHANDSVISNING"));
+        assert!(screen(&narrow).contains("TEST-SW-B"));
+        assert!(screen(&narrow).contains("Place out"));
+    }
+
+    #[test]
+    fn quick_cabling_connects_with_mouse_and_advances_source() {
+        use crate::{
+            app::SwitchSide,
+            sim::{CableType, PortKind, SwitchId},
+        };
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+
+        let mut world = WorldState::demo();
+        let target = world.nodes[0].nics[1].id;
+        world.disconnect_port(target).unwrap();
+        let mut app = AppState {
+            mode: AppMode::SwitchInspect {
+                rack_id: RackId(0),
+                switch_id: SwitchId(0),
+            },
+            ..AppState::default()
+        };
+        app.switch_inspect.side = SwitchSide::Rear;
+        app.switch_inspect.selected_port_idx = 1;
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let button = app.switch_inspect.hitboxes.quick_cable.unwrap();
+        app.handle_mouse(
+            &mut world,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: button.x,
+                row: button.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let quick = app.switch_inspect.quick_cable.as_ref().unwrap();
+        assert_eq!(quick.selected_device, Some(target.owner));
+        assert_eq!(quick.source_port_id.kind, PortKind::Switch(1));
+        let rack_rect = quick.hitboxes.rack_list.unwrap();
+        let cable_rect = quick.hitboxes.cable_list.unwrap();
+        let body = Rect::new(1, 2, 138, 37);
+        let [left, right] =
+            Layout::horizontal([Constraint::Percentage(40), Constraint::Percentage(60)])
+                .areas(body);
+        let [cables, target_panel] =
+            Layout::vertical([Constraint::Percentage(30), Constraint::Percentage(70)]).areas(right);
+        let inner = |rect: Rect| Rect::new(rect.x + 1, rect.y + 1, rect.width - 2, rect.height - 2);
+        assert_eq!(rack_rect, inner(left));
+        let cable_inner = inner(cables);
+        assert_eq!(
+            cable_rect,
+            Rect::new(
+                cable_inner.x,
+                cable_inner.y + 1,
+                cable_inner.width,
+                cable_inner.height - 1
+            )
+        );
+        assert_eq!(quick.hitboxes.ports[0].1.y, inner(target_panel).y);
+        assert!(screen(&terminal).contains("MMF OM4"));
+        let port_rect = quick
+            .hitboxes
+            .ports
+            .iter()
+            .find(|(id, _)| *id == target)
+            .unwrap()
+            .1;
+        let stock = world.player_gear.count_cables(CableType::MmfOm4);
+        let cable_count = world.cables.len();
+        app.handle_mouse(
+            &mut world,
+            MouseEvent {
+                kind: MouseEventKind::Down(MouseButton::Left),
+                column: port_rect.x,
+                row: port_rect.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_eq!(world.player_gear.count_cables(CableType::MmfOm4), stock - 1);
+        assert_eq!(world.cables.len(), cable_count + 1);
+        let cable = world.cables.last().unwrap();
+        assert_eq!(
+            (cable.end_a.kind, cable.end_b),
+            (PortKind::Switch(1), target)
+        );
+        assert!(cable.is_neatly_routed);
+
+        app.handle_key(&mut world, KeyEvent::new(KeyCode::Tab, KeyModifiers::NONE));
+        assert_eq!(
+            app.switch_inspect
+                .quick_cable
+                .as_ref()
+                .unwrap()
+                .source_port_id
+                .kind,
+            PortKind::Switch(0)
+        );
+        app.handle_key(&mut world, KeyEvent::new(KeyCode::Esc, KeyModifiers::NONE));
+        assert!(app.switch_inspect.quick_cable.is_none());
+        assert_eq!(app.switch_inspect.side, SwitchSide::Rear);
+        assert_eq!(app.switch_inspect.selected_port_idx, 0);
+    }
+
+    #[test]
+    fn quick_cabling_layout_and_controls_handle_small_terminals() {
+        use crate::{app::SwitchSide, sim::SwitchId};
+        use crossterm::event::{KeyCode, KeyEvent, KeyModifiers, MouseEvent, MouseEventKind};
+
+        let mut world = WorldState::demo();
+        let mut app = AppState {
+            mode: AppMode::SwitchInspect {
+                rack_id: RackId(0),
+                switch_id: SwitchId(0),
+            },
+            ..AppState::default()
+        };
+        app.switch_inspect.side = SwitchSide::Rear;
+        app.switch_inspect.selected_port_idx = 1;
+        app.handle_key(
+            &mut world,
+            KeyEvent::new(KeyCode::Char('f'), KeyModifiers::NONE),
+        );
+        for (width, height) in [(140, 40), (80, 24), (40, 12), (1, 1)] {
+            let mut terminal = Terminal::new(TestBackend::new(width, height)).unwrap();
+            terminal
+                .draw(|frame| draw(frame, &world, &mut app))
+                .unwrap();
+            if width == 40 {
+                assert!(screen(&terminal).contains("MMF OM4"));
+                assert!(
+                    !app.switch_inspect
+                        .quick_cable
+                        .as_ref()
+                        .unwrap()
+                        .hitboxes
+                        .ports
+                        .is_empty()
+                );
+            }
+        }
+        let mut terminal = Terminal::new(TestBackend::new(140, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let quick = app.switch_inspect.quick_cable.as_ref().unwrap();
+        let rack_row = quick
+            .hitboxes
+            .devices
+            .iter()
+            .find(|(id, _)| Some(*id) != quick.selected_device)
+            .unwrap()
+            .1;
+        app.handle_mouse(
+            &mut world,
+            MouseEvent {
+                kind: MouseEventKind::Moved,
+                column: rack_row.x,
+                row: rack_row.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let quick = app.switch_inspect.quick_cable.as_ref().unwrap();
+        assert_eq!(
+            quick.selected_device,
+            quick
+                .hitboxes
+                .devices
+                .iter()
+                .find(|(_, rect)| rect.y == rack_row.y)
+                .map(|(id, _)| *id)
+        );
+        let old_index = quick.selected_cable_index;
+        let cable_list = quick.hitboxes.cable_list.unwrap();
+        app.handle_mouse(
+            &mut world,
+            MouseEvent {
+                kind: MouseEventKind::ScrollDown,
+                column: cable_list.x,
+                row: cable_list.y,
+                modifiers: KeyModifiers::NONE,
+            },
+        );
+        assert_ne!(
+            app.switch_inspect
+                .quick_cable
+                .as_ref()
+                .unwrap()
+                .selected_cable_index,
+            old_index
+        );
     }
 
     #[test]

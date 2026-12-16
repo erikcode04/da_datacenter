@@ -1,3 +1,17 @@
+# FAS 16: Snabbkabling från switch
+
+- `F` eller `[F] Snabbkabling` på switchens baksida öppnar en racköversikt, kabelväljare och målportar.
+- `W/S` väljer enhet, `Q/E` byter rack, pilarna väljer kabel, `A/D` väljer port och `Enter` ansluter. `R` växlar kabeldragning, `Tab` väljer nästa lediga källport och `Esc` återgår.
+- Mushovring, klick och mushjul stöds; kompatibilitet och avstånd visas innan anslutning. Den befintliga anslutningslogiken hanterar lager och luftflöde.
+
+# FAS 15: Kategoribaserad rackmontering
+
+- Place Mode använder tvåstegsnavigering mellan Servrar/Switchar och deras lösa enheter.
+- Mushovring och musknappar väljer kategorier, objekt och back/navigation.
+- Rackinspektionen visar handritad pixel-art och håller batch-montering inom vald kategori.
+- Monteringspanelen ger plats åt hela inventariespriten och namnet på vald enhet.
+- Små terminaler prioriterar listan och döljer sprite-förhandsvisningen utan layoutfel.
+
 # FAS 14: Direktmontering i rackvyn
 
 - Tomma U-platser har en klickbar `[ Montera enhet ]`-knapp och genvägen `M`.
@@ -6,6 +20,11 @@
 - Blinkande giltig/ogiltig förhandsvisning täcker enhetens U-höjd. Montering använder världens befintliga mount-flöde och stannar i Place Mode för batchmontering.
 
 # Projektstatus
+
+## Switchvyn
+
+- VLAN-listan styrs med WASD och portlistan med piltangenterna. `I` lägger till VLAN och `Delete` tar bort valt VLAN.
+- Valda rader förblir synliga även när listorna är längre än panelerna.
 
 ## FAS 13: Fri rackplacering
 

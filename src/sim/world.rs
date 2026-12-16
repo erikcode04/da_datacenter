@@ -914,13 +914,12 @@ impl WorldState {
         }
     }
 
-    pub fn connect_ports(
-        &mut self,
+    fn validate_physical_connection(
+        &self,
         a: PortId,
         b: PortId,
         cable_type: CableType,
-        neat: bool,
-    ) -> Result<CableId, CableError> {
+    ) -> Result<f32, CableError> {
         if a == b {
             return Err(CableError::SamePort);
         }
@@ -948,6 +947,31 @@ impl WorldState {
             port_a,
             port_b,
         )?;
+        Ok(length)
+    }
+
+    pub fn can_connect_ports(
+        &self,
+        a: PortId,
+        b: PortId,
+        cable_type: CableType,
+    ) -> Result<f32, CableError> {
+        let length = self.validate_physical_connection(a, b, cable_type)?;
+        let port_a = self.port(a).ok_or(CableError::PortNotFound)?;
+        let port_b = self.port(b).ok_or(CableError::PortNotFound)?;
+        super::cables::cable_type_compatibility(cable_type, port_a, port_b)?;
+        Ok(length)
+    }
+
+    pub fn connect_ports(
+        &mut self,
+        a: PortId,
+        b: PortId,
+        cable_type: CableType,
+        neat: bool,
+    ) -> Result<CableId, CableError> {
+        let length = self.validate_physical_connection(a, b, cable_type)?;
+        let connector = cable_type.connector();
         let next = self
             .next_cable_id
             .checked_add(1)
@@ -1832,6 +1856,77 @@ impl WorldState {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn quick_cable_validation_is_pure_and_checks_topology_and_optics() {
+        let mut world = WorldState::demo();
+        let source = PortId {
+            owner: DeviceId::Switch(SwitchId(0)),
+            kind: PortKind::Switch(1),
+        };
+        let target = PortId {
+            owner: DeviceId::Server(NodeId(0)),
+            kind: PortKind::Nic(1),
+        };
+        let remote = PortId {
+            owner: DeviceId::Server(NodeId(2)),
+            kind: PortKind::Nic(0),
+        };
+        assert_eq!(
+            world.can_connect_ports(source, target, CableType::MmfOm4),
+            Err(CableError::PortOccupied)
+        );
+        world.disconnect_port(target).unwrap();
+        world.disconnect_port(remote).unwrap();
+        let before = serde_json::to_value(&world).unwrap();
+        let om4 = world
+            .can_connect_ports(source, target, CableType::MmfOm4)
+            .unwrap();
+        let dac = world
+            .can_connect_ports(source, target, CableType::DacTwinax)
+            .unwrap();
+        assert!((om4 - (0.5 + 8.0 * 0.04445)).abs() < 0.0001);
+        assert_eq!(om4, dac);
+        assert_eq!(serde_json::to_value(&world).unwrap(), before);
+        assert_eq!(
+            world.can_connect_ports(source, remote, CableType::DacTwinax),
+            Err(CableError::DacBetweenRacks)
+        );
+        let bmc = world.nodes[0].bmc.oob_port.id;
+        world.disconnect_port(bmc).unwrap();
+        assert_eq!(
+            world.can_connect_ports(source, bmc, CableType::Cat6A),
+            Err(CableError::InvalidTopology)
+        );
+        let oob = PortId {
+            owner: DeviceId::Switch(SwitchId(5)),
+            kind: PortKind::Switch(0),
+        };
+        assert_eq!(
+            world.can_connect_ports(oob, target, CableType::Cat6A),
+            Err(CableError::InvalidTopology)
+        );
+        world.nodes[0].nics[1].form_factor = PortFormFactor::Rj45;
+        assert_eq!(
+            world.can_connect_ports(source, target, CableType::MmfOm4),
+            Err(CableError::IncompatiblePort)
+        );
+        world.nodes[0].nics[1].form_factor = PortFormFactor::Sfp28;
+        world.nodes[0].nics[1].transceiver = None;
+        assert_eq!(
+            world.can_connect_ports(source, target, CableType::MmfOm4),
+            Err(CableError::LinkMismatch(LinkError::MissingTransceiver))
+        );
+        assert_eq!(
+            world.can_connect_ports(source, target, CableType::DacTwinax),
+            Ok(dac)
+        );
+        world.nodes[0].nics[1].transceiver = world.switches[0].ports[1].transceiver.clone();
+        assert_eq!(
+            world.can_connect_ports(source, target, CableType::SmfOs2),
+            Err(CableError::LinkMismatch(LinkError::MediaMismatch))
+        );
+    }
 
     #[test]
     fn customer_demarc_tile_contract_cables_and_economy() {

@@ -118,7 +118,7 @@ pub fn render(
     }
     let status_text = match ui.side {
         SwitchSide::Front => format!(
-            "{}  [↑/↓] Välj rad  [←/→] Byt panel  [A] Lägg till VLAN  [Del] Ta bort VLAN",
+            "{}  [W/A/S/D] Välj VLAN  [Pilar] Välj port  [I] Lägg till VLAN  [Del] Ta bort VLAN",
             ui.message
         ),
         SwitchSide::Rear => format!(
@@ -126,10 +126,26 @@ pub fn render(
             ui.message
         ),
     };
-    frame.render_widget(
-        Paragraph::new(status_text).block(Block::default().title(" STATUS ").borders(Borders::ALL)),
-        status,
-    );
+    let status_block = Block::default().title(" STATUS ").borders(Borders::ALL);
+    let status_inner = status_block.inner(status);
+    frame.render_widget(status_block, status);
+    if ui.side == SwitchSide::Rear && status_inner.width >= 20 {
+        let [text, button] =
+            Layout::horizontal([Constraint::Min(0), Constraint::Length(17)]).areas(status_inner);
+        frame.render_widget(Paragraph::new(status_text), text);
+        frame.render_widget(
+            Paragraph::new("[F] Snabbkabling").style(
+                Style::default()
+                    .fg(Color::Black)
+                    .bg(Color::Cyan)
+                    .add_modifier(Modifier::BOLD),
+            ),
+            button,
+        );
+        ui.hitboxes.quick_cable = Some(button);
+    } else {
+        frame.render_widget(Paragraph::new(status_text), status_inner);
+    }
 }
 
 fn render_front(
@@ -150,11 +166,20 @@ fn render_front(
     let vlan_inner = vlan_block.inner(left);
     frame.render_widget(vlan_block, left);
     ui.hitboxes.vlan_rows.clear();
-    for (index, vlan) in sw.vlans.iter().enumerate() {
-        let y = vlan_inner.y + index as u16;
-        if y >= vlan_inner.bottom().saturating_sub(3) {
-            break;
-        }
+    ui.selected_vlan_idx = ui.selected_vlan_idx.min(sw.vlans.len().saturating_sub(1));
+    let vlan_visible = usize::from(vlan_inner.height.saturating_sub(3));
+    let vlan_start = ui
+        .selected_vlan_idx
+        .saturating_sub(vlan_visible.saturating_sub(1));
+    for (row, (index, vlan)) in sw
+        .vlans
+        .iter()
+        .enumerate()
+        .skip(vlan_start)
+        .take(vlan_visible)
+        .enumerate()
+    {
+        let y = vlan_inner.y + row as u16;
         let rect = Rect::new(vlan_inner.x, y, vlan_inner.width, 1);
         let selected = index == ui.selected_vlan_idx;
         frame.render_widget(
@@ -226,11 +251,20 @@ fn render_front(
     let port_inner = port_block.inner(right);
     frame.render_widget(port_block, right);
     ui.hitboxes.port_rows.clear();
-    for (index, port) in sw.ports.iter().enumerate() {
-        let y = port_inner.y + index as u16;
-        if y >= port_inner.bottom() {
-            break;
-        }
+    ui.selected_port_idx = ui.selected_port_idx.min(sw.ports.len().saturating_sub(1));
+    let port_visible = usize::from(port_inner.height);
+    let port_start = ui
+        .selected_port_idx
+        .saturating_sub(port_visible.saturating_sub(1));
+    for (row, (index, port)) in sw
+        .ports
+        .iter()
+        .enumerate()
+        .skip(port_start)
+        .take(port_visible)
+        .enumerate()
+    {
+        let y = port_inner.y + row as u16;
         let rect = Rect::new(port_inner.x, y, port_inner.width, 1);
         let selected = index == ui.selected_port_idx;
         let link = match &port.link_state {
@@ -286,8 +320,10 @@ fn render_rear(
     }
     let count = sw.ports.len() as u16;
     let column_width = (inner.width / count).max(12);
-    for (index, port) in sw.ports.iter().enumerate() {
-        let x = inner.x + index as u16 * column_width;
+    let visible = usize::from(inner.width / column_width).max(1);
+    let start = ui.selected_port_idx.saturating_sub(visible - 1);
+    for (column, (index, port)) in sw.ports.iter().enumerate().skip(start).enumerate() {
+        let x = inner.x + column as u16 * column_width;
         if x >= inner.right() {
             break;
         }
@@ -469,5 +505,34 @@ mod tests {
             .unwrap();
         assert!(screen(&terminal).contains("PORTAR / KABLAR"));
         assert!(screen(&terminal).contains("KABELINSPEKTION"));
+    }
+
+    #[test]
+    fn switch_front_keeps_both_selected_rows_visible() {
+        let mut world = WorldState::demo();
+        let switch = world
+            .switches
+            .iter_mut()
+            .find(|sw| sw.id == SwitchId(0))
+            .unwrap();
+        switch.vlans = (1..=30).collect();
+        let mut ui = SwitchInspectUi {
+            selected_vlan_idx: 29,
+            selected_port_idx: switch.ports.len() - 1,
+            ..SwitchInspectUi::default()
+        };
+        let mut terminal = Terminal::new(TestBackend::new(120, 20)).unwrap();
+        terminal
+            .draw(|frame| render(frame, frame.area(), &world, RackId(0), SwitchId(0), &mut ui))
+            .unwrap();
+        assert!(ui.hitboxes.vlan_rows.iter().any(|(index, _)| *index == 29));
+        assert!(
+            ui.hitboxes
+                .port_rows
+                .iter()
+                .any(|(index, _)| *index == ui.selected_port_idx)
+        );
+        assert!(screen(&terminal).contains("▶ VLAN 30"));
+        assert!(screen(&terminal).contains("[W/A/S/D]"));
     }
 }

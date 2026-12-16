@@ -1,5 +1,5 @@
 use crate::{
-    app::{AppState, RackZoomLevel, resolve_u_slot},
+    app::{AppState, RackZoomLevel, mount_categories, mount_category_items, resolve_u_slot},
     sim::{
         DeviceId, InventoryItemKind, LinkState, NetworkSwitch, PowerState, RackId, RackSlot,
         ServerNode, WARNING_TEMP_C, WorldState,
@@ -309,6 +309,12 @@ pub fn render(
     app.rack_place.place_out_button = None;
     app.rack_place.place_cancel_button = None;
     app.rack_place.place_list_rect = None;
+    app.rack_place.place_category_rects.clear();
+    app.rack_place.place_back_button_rect = None;
+    app.rack_place.place_item_rects.clear();
+    app.rack_place.place_category_rects.clear();
+    app.rack_place.place_back_button_rect = None;
+    app.rack_place.place_item_rects.clear();
     let Some(rack) = world.racks.iter().find(|rack| rack.id == rack_id) else {
         frame.render_widget(Paragraph::new("Racket finns inte."), area);
         return;
@@ -355,7 +361,9 @@ pub fn render(
     let preview_item = app
         .rack_place
         .active
-        .then(|| world.available_rack_items())
+        .then_some(app.rack_place.active_category)
+        .flatten()
+        .map(|category| mount_category_items(world, category))
         .and_then(|items| items.get(app.rack_place.selected_item_index).cloned());
     let preview_valid = preview_item.as_ref().is_some_and(|item| {
         u8::try_from(selected + 1)
@@ -483,7 +491,14 @@ pub fn render_inspect(
     let slot = resolve_u_slot(world, rack_id, node_index, app.selected_u_slot);
     let block = Block::default()
         .title(if app.rack_place.active {
-            format!(" MONTERA I RACK (U{:02}) ", slot + 1)
+            match app.rack_place.active_category {
+                Some(category) => format!(
+                    " MONTERA I RACK (U{:02}) // {} ",
+                    slot + 1,
+                    category.label().to_uppercase()
+                ),
+                None => format!(" MONTERA I RACK (U{:02}) ", slot + 1),
+            }
         } else {
             " INSPECT: VALD PLATS ".into()
         })
@@ -664,69 +679,187 @@ fn render_place_inspect(
     if area.width == 0 || area.height == 0 {
         return;
     }
-    let items: Vec<crate::sim::RackPlaceableItem> = world.available_rack_items();
-    if !items.is_empty() {
-        app.rack_place.selected_item_index =
-            app.rack_place.selected_item_index.min(items.len() - 1);
-    }
-    let selected_item = items.get(app.rack_place.selected_item_index);
     let valid_height = area.height >= 4;
-    let list_height = if valid_height {
-        area.height.saturating_sub(3)
+    let bottom_rows = if valid_height { 3 } else { 1 };
+    let content = Rect::new(
+        area.x,
+        area.y,
+        area.width,
+        area.height.saturating_sub(bottom_rows),
+    );
+    let show_preview = area.width >= 48 && content.height >= 11;
+    let (list_rect, preview_rect) = if show_preview {
+        let [left, right] =
+            Layout::horizontal([Constraint::Min(28), Constraint::Length(20)]).areas(content);
+        (left, Some(right))
     } else {
-        area.height.saturating_sub(1)
+        (content, None)
     };
-    let list_rect = Rect::new(area.x, area.y, area.width, list_height);
     app.rack_place.place_list_rect = Some(list_rect);
-    let visible = usize::from(list_height);
-    if app.rack_place.selected_item_index < app.rack_place.scroll_offset {
-        app.rack_place.scroll_offset = app.rack_place.selected_item_index;
-    } else if visible > 0
-        && app.rack_place.selected_item_index >= app.rack_place.scroll_offset + visible
-    {
-        app.rack_place.scroll_offset = app.rack_place.selected_item_index + 1 - visible;
-    }
-    app.rack_place.scroll_offset = app
+
+    let categories = mount_categories(world);
+    app.rack_place.selected_category_index = app
         .rack_place
-        .scroll_offset
-        .min(items.len().saturating_sub(visible));
-    let list_lines = if items.is_empty() {
-        vec![Line::styled(
-            "Inga fler enheter i inventariet.",
-            Style::default().fg(DIM),
-        )]
-    } else {
-        items
+        .selected_category_index
+        .min(categories.len().saturating_sub(1));
+    let mut selected_item = None;
+
+    if let Some(category) = app.rack_place.active_category {
+        let items = mount_category_items(world, category);
+        app.rack_place.selected_item_index = app
+            .rack_place
+            .selected_item_index
+            .min(items.len().saturating_sub(1));
+        selected_item = items.get(app.rack_place.selected_item_index).cloned();
+        let visible = usize::from(list_rect.height.saturating_sub(1));
+        if app.rack_place.selected_item_index < app.rack_place.scroll_offset {
+            app.rack_place.scroll_offset = app.rack_place.selected_item_index;
+        } else if visible > 0
+            && app.rack_place.selected_item_index >= app.rack_place.scroll_offset + visible
+        {
+            app.rack_place.scroll_offset = app.rack_place.selected_item_index + 1 - visible;
+        }
+        app.rack_place.scroll_offset = app
+            .rack_place
+            .scroll_offset
+            .min(items.len().saturating_sub(visible));
+
+        let back_rect = Rect::new(list_rect.x, list_rect.y, list_rect.width, 1);
+        app.rack_place.place_back_button_rect = Some(back_rect);
+        let mut lines = vec![Line::styled(
+            "[ <- Tillbaka ]",
+            Style::default()
+                .fg(Color::Cyan)
+                .add_modifier(Modifier::BOLD),
+        )];
+        for (index, item) in items
             .iter()
             .enumerate()
             .skip(app.rack_place.scroll_offset)
             .take(visible)
-            .map(|(index, item)| {
-                let selected = index == app.rack_place.selected_item_index;
-                let line = Line::from(format!(
-                    "{} [{}] {} ({}U)",
-                    if selected { "▶" } else { " " },
-                    item.type_label,
-                    item.name,
-                    item.u_height
-                ));
-                let y = list_rect.y + (index - app.rack_place.scroll_offset) as u16;
-                app.rack_place
-                    .place_item_rows
-                    .push((index, Rect::new(list_rect.x, y, list_rect.width, 1)));
-                if selected {
-                    line.style(
-                        Style::default()
-                            .fg(Color::Yellow)
-                            .add_modifier(Modifier::BOLD),
-                    )
-                } else {
-                    line
-                }
-            })
-            .collect()
-    };
-    frame.render_widget(Paragraph::new(list_lines), list_rect);
+        {
+            let selected = index == app.rack_place.selected_item_index;
+            let y = list_rect.y + 1 + (index - app.rack_place.scroll_offset) as u16;
+            let rect = Rect::new(list_rect.x, y, list_rect.width, 1);
+            app.rack_place.place_item_rows.push((index, rect));
+            app.rack_place.place_item_rects.push((index, rect));
+            let line = Line::from(format!(
+                "{} [{}] {} ({}U)",
+                if selected { ">" } else { " " },
+                item.type_label,
+                item.name,
+                item.u_height
+            ));
+            lines.push(if selected {
+                line.style(
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                line
+            });
+        }
+        if items.is_empty() {
+            lines.push(Line::styled(
+                "Inga fler enheter i kategorin.",
+                Style::default().fg(DIM),
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines), list_rect);
+    } else {
+        let visible = usize::from(list_rect.height);
+        if app.rack_place.selected_category_index < app.rack_place.scroll_offset {
+            app.rack_place.scroll_offset = app.rack_place.selected_category_index;
+        } else if visible > 0
+            && app.rack_place.selected_category_index >= app.rack_place.scroll_offset + visible
+        {
+            app.rack_place.scroll_offset = app.rack_place.selected_category_index + 1 - visible;
+        }
+        app.rack_place.scroll_offset = app
+            .rack_place
+            .scroll_offset
+            .min(categories.len().saturating_sub(visible));
+        let mut lines = Vec::new();
+        for (index, category) in categories
+            .iter()
+            .enumerate()
+            .skip(app.rack_place.scroll_offset)
+            .take(visible)
+        {
+            let y = list_rect.y + (index - app.rack_place.scroll_offset) as u16;
+            let rect = Rect::new(list_rect.x, y, list_rect.width, 1);
+            app.rack_place.place_category_rects.push((*category, rect));
+            let selected = index == app.rack_place.selected_category_index;
+            let count = mount_category_items(world, *category).len();
+            let line = Line::from(format!(
+                "{}> {} ({} st)",
+                if selected { "" } else { " " },
+                category.label(),
+                count
+            ));
+            lines.push(if selected {
+                line.style(
+                    Style::default()
+                        .fg(Color::Yellow)
+                        .add_modifier(Modifier::BOLD),
+                )
+            } else {
+                line
+            });
+        }
+        if categories.is_empty() {
+            lines.push(Line::styled(
+                "Inga fler enheter i inventariet.",
+                Style::default().fg(DIM),
+            ));
+        }
+        frame.render_widget(Paragraph::new(lines), list_rect);
+    }
+
+    if let Some(preview) = preview_rect {
+        let block = Block::default()
+            .title(" FÖRHANDSVISNING ")
+            .borders(Borders::ALL);
+        let inner = block.inner(preview);
+        frame.render_widget(block, preview);
+        let kind = selected_item
+            .as_ref()
+            .and_then(|item| match item.device_id {
+                DeviceId::Server(_) => Some(InventoryItemKind::LooseServer),
+                DeviceId::Switch(_) => Some(InventoryItemKind::LooseSwitch),
+                DeviceId::Customer(_) => None,
+            });
+        if let Some(kind) = kind {
+            let background = Color::Rgb(26, 30, 40);
+            let width = 16u16.min(inner.width);
+            let height = 8u16.min(inner.height);
+            let sprite_rect = Rect::new(
+                inner.x + inner.width.saturating_sub(width) / 2,
+                inner.y,
+                width,
+                height,
+            );
+            frame.render_widget(
+                Paragraph::new(render_sprite_lines(&sprite_for_item(kind), background)),
+                sprite_rect,
+            );
+        }
+        let label = selected_item
+            .as_ref()
+            .map(|item| format!("{}U • {}", item.u_height, item.name));
+        if let Some(label) = label {
+            frame.render_widget(
+                Paragraph::new(label),
+                Rect::new(
+                    inner.x,
+                    inner.y + inner.height.saturating_sub(1),
+                    inner.width,
+                    1,
+                ),
+            );
+        }
+    }
     if !valid_height {
         return;
     }
@@ -738,6 +871,7 @@ fn render_place_inspect(
     let buttons = Rect::new(area.x, button_y, area.width, 1);
     let target = u8::try_from(selected_slot + 1).ok();
     let check = selected_item
+        .as_ref()
         .and_then(|item| target.map(|base| world.can_mount_at(rack_id, base, item.u_height)));
     let status = match (&selected_item, &check) {
         (Some(item), Some(Ok(()))) => format!(
