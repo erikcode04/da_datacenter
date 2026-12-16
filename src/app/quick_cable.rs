@@ -308,11 +308,12 @@ impl QuickCableState {
             KeyCode::Char('s' | 'S') | KeyCode::Down => (
                 x,
                 y.saturating_add(1)
-                    .min(world.floor.height.saturating_sub(1)),
+                    .min(usize::from(world.floor.height.saturating_sub(1))),
             ),
             KeyCode::Char('a' | 'A') | KeyCode::Left => (x.saturating_sub(1), y),
             KeyCode::Char('d' | 'D') | KeyCode::Right => (
-                x.saturating_add(1).min(world.floor.width.saturating_sub(1)),
+                x.saturating_add(1)
+                    .min(usize::from(world.floor.width.saturating_sub(1))),
                 y,
             ),
             _ => return,
@@ -582,7 +583,10 @@ mod tests {
         }
         assert_eq!(
             state.external_picker_cursor,
-            (world.floor.width - 1, world.floor.height - 1)
+            (
+                usize::from(world.floor.width - 1),
+                usize::from(world.floor.height - 1)
+            )
         );
         state.handle_key(&mut world, KeyCode::Esc);
         state.handle_key(&mut world, KeyCode::Char('x'));

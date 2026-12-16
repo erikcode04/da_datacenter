@@ -1,4 +1,5 @@
 use serde::{Deserialize, Serialize};
+use std::collections::HashSet;
 
 use super::world::{Rack, RackId, RackSlot};
 
@@ -97,15 +98,31 @@ impl ThermalGrid {
             .then(|| (self.it_power_kw + self.cooling_power_kw) / self.it_power_kw)
     }
 
-    pub fn update(&mut self, cooling_units: &mut [CoolingUnit], racks: &mut [Rack]) {
+    pub fn update(
+        &mut self,
+        cooling_units: &mut [CoolingUnit],
+        racks: &mut [Rack],
+        hall_racks: &HashSet<RackId>,
+        hall_cooling: &HashSet<CoolingId>,
+        located_cooling: &HashSet<CoolingId>,
+    ) {
+        let active: Vec<bool> = cooling_units
+            .iter()
+            .map(|unit| match unit.unit_type {
+                CoolingType::RearDoorHx { rack_id } => hall_racks.contains(&rack_id),
+                _ => hall_cooling.contains(&unit.id),
+            })
+            .collect();
         let total_w: f32 = racks
             .iter()
+            .filter(|rack| hall_racks.contains(&rack.id))
             .map(|rack| rack.pdu_a.load_w + rack.pdu_b.load_w)
             .sum();
         self.it_power_kw = total_w / 1000.0;
         let exhaust_rise = if total_w > 0.0 {
             racks
                 .iter()
+                .filter(|rack| hall_racks.contains(&rack.id))
                 .map(|rack| {
                     (rack.exhaust_temp_c - rack.intake_temp_c).max(0.0)
                         * (rack.pdu_a.load_w + rack.pdu_b.load_w)
@@ -117,8 +134,20 @@ impl ThermalGrid {
         };
         let return_air_temp = self.room_temp_c + exhaust_rise;
         let mut rear_removed = vec![0.0_f32; racks.len()];
-        for unit in cooling_units.iter_mut() {
+        for (unit, active) in cooling_units.iter_mut().zip(&active) {
             unit.fault = None;
+            if !active {
+                unit.cooling_capacity_kw = 0.0;
+                unit.power_draw_kw = 0.0;
+                if let CoolingType::RearDoorHx { rack_id } = unit.unit_type {
+                    if !racks.iter().any(|rack| rack.id == rack_id) {
+                        unit.fault = Some(format!("Rack {:?} saknas", rack_id));
+                    }
+                } else if !located_cooling.contains(&unit.id) {
+                    unit.fault = Some("Kylenheten saknar golvposition".into());
+                }
+                continue;
+            }
             if let CoolingType::RearDoorHx { rack_id } = unit.unit_type {
                 if let Some(index) = racks.iter().position(|rack| rack.id == rack_id) {
                     let rack = &racks[index];
@@ -151,6 +180,7 @@ impl ThermalGrid {
         let remaining_rise: f32 = if total_w > 0.0 {
             racks
                 .iter()
+                .filter(|rack| hall_racks.contains(&rack.id))
                 .map(|rack| {
                     (rack.exhaust_temp_c - rack.intake_temp_c).max(0.0)
                         * (rack.pdu_a.load_w + rack.pdu_b.load_w)
@@ -170,19 +200,24 @@ impl ThermalGrid {
         self.room_temp_c += (self.it_power_kw - cooling_kw) / 300.0;
         let airflow: f32 = cooling_units
             .iter()
-            .filter(|unit| !matches!(unit.unit_type, CoolingType::RearDoorHx { .. }))
-            .map(|unit| {
+            .zip(&active)
+            .filter(|(unit, active)| {
+                **active && !matches!(unit.unit_type, CoolingType::RearDoorHx { .. })
+            })
+            .map(|(unit, _)| {
                 (unit.fan_speed_pct / 100.0).clamp(0.0, 1.0)
                     * (1.0 - 0.8 * (unit.filter_clog_pct / 100.0).clamp(0.0, 1.0))
             })
             .sum();
         let min_target = cooling_units
             .iter()
-            .filter(|unit| {
-                unit.fan_speed_pct > 0.0
+            .zip(&active)
+            .filter(|(unit, active)| {
+                **active
+                    && unit.fan_speed_pct > 0.0
                     && !matches!(unit.unit_type, CoolingType::RearDoorHx { .. })
             })
-            .map(|unit| unit.target_supply_temp_c)
+            .map(|(unit, _)| unit.target_supply_temp_c)
             .reduce(f32::min);
         let max_drop = min_target
             .map(|target| (self.room_temp_c - target).max(0.0))
@@ -237,6 +272,89 @@ mod tests {
         let open_temp = rack_intake_temperature(20.0, 40.0, &empty, 0.0);
         assert!(open_temp > rack_intake_temperature(20.0, 40.0, &blanked, 0.0));
         assert!(rack_intake_temperature(20.0, 40.0, &empty, 0.8) > open_temp);
+    }
+
+    #[test]
+    fn office_and_loading_dock_are_isolated_from_hall_and_pue() {
+        use crate::sim::{
+            DeviceId, NetworkSwitch, RoomKind, SwitchId, SwitchTier, Tile, WorldState, ZoneId,
+            ZoneInfo,
+        };
+        let mut baseline = WorldState::demo();
+        let zones = [
+            ZoneInfo {
+                id: ZoneId(1),
+                name: "Kontor".into(),
+                kind: RoomKind::Office,
+                ambient_temp_c: 21.0,
+            },
+            ZoneInfo {
+                id: ZoneId(2),
+                name: "Lastkaj".into(),
+                kind: RoomKind::LoadingDock,
+                ambient_temp_c: 19.0,
+            },
+        ];
+        baseline.floor.zone_defs.extend(zones);
+        for (x, y, id) in [
+            (3, 7, ZoneId(1)),
+            (4, 7, ZoneId(1)),
+            (6, 7, ZoneId(2)),
+            (7, 7, ZoneId(2)),
+        ] {
+            baseline.floor.zones[y * usize::from(baseline.floor.width) + x] = id;
+        }
+        let mut isolated = baseline.clone();
+        for (index, x) in [(0, 3), (1, 6)] {
+            let rack_id = RackId(10 + index);
+            let switch_id = SwitchId(20 + index);
+            let mut rack = baseline.racks[0].clone();
+            rack.id = rack_id;
+            rack.label = format!("EXT-{index}");
+            rack.slots.fill(RackSlot::Empty);
+            rack.mount(DeviceId::Switch(switch_id), 1, 1).unwrap();
+            isolated.racks.push(rack);
+            isolated.switches.push(NetworkSwitch::demo(
+                switch_id,
+                SwitchTier::LeafToR,
+                format!("EXT-SW-{index}"),
+                0,
+            ));
+            isolated.floor.set_tile(x, 7, Tile::Rack(rack_id)).unwrap();
+            let cooling_id = CoolingId(20 + index);
+            isolated
+                .cooling_units
+                .push(CoolingUnit::demo(cooling_id, CoolingType::CracCompressor));
+            isolated
+                .floor
+                .set_tile(x + 1, 7, Tile::CracUnit(cooling_id))
+                .unwrap();
+        }
+        isolated.cooling_units.push(CoolingUnit::demo(
+            CoolingId(30),
+            CoolingType::RearDoorHx {
+                rack_id: RackId(10),
+            },
+        ));
+        for _ in 0..10 {
+            baseline.tick();
+            isolated.tick();
+        }
+        assert_eq!(isolated.racks[3].intake_temp_c, 21.0);
+        assert_eq!(isolated.racks[4].intake_temp_c, 19.0);
+        assert!(isolated.racks[3].pdu_a.load_w > 0.0 && isolated.racks[4].pdu_a.load_w > 0.0);
+        assert_eq!(isolated.thermal.room_temp_c, baseline.thermal.room_temp_c);
+        assert_eq!(isolated.thermal.it_power_kw, baseline.thermal.it_power_kw);
+        assert_eq!(
+            isolated.thermal.cooling_power_kw,
+            baseline.thermal.cooling_power_kw
+        );
+        assert_eq!(isolated.thermal.pue(), baseline.thermal.pue());
+        assert!(isolated.last_power_cost_per_tick > baseline.last_power_cost_per_tick);
+        for unit in &isolated.cooling_units[2..] {
+            assert_eq!(unit.cooling_capacity_kw, 0.0);
+            assert_eq!(unit.power_draw_kw, 0.0);
+        }
     }
 
     #[test]

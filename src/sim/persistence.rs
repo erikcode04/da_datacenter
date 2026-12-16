@@ -88,6 +88,10 @@ impl WorldState {
         let mut world: Self =
             serde_json::from_str(&contents).context("sparfilen är inte giltig speldata")?;
         world
+            .floor
+            .ensure_zones_initialized()
+            .context("sparfilens zoner är ogiltiga")?;
+        world
             .validate_save()
             .context("sparfilens spelvärld är ogiltig")?;
         world.update_cable_airflow();
@@ -99,14 +103,15 @@ impl WorldState {
         ensure!(
             self.floor.width > 0
                 && self.floor.height > 0
-                && self.floor.width.checked_mul(self.floor.height) == Some(self.floor.tiles.len()),
+                && usize::from(self.floor.width) * usize::from(self.floor.height)
+                    == self.floor.tiles.len(),
             "ogiltig golvkarta"
         );
+        self.floor.validate_zones().context("ogiltiga golvzoner")?;
         ensure!(
-            matches!(
-                self.floor.tile(self.player.x, self.player.y),
-                Some(Tile::Floor)
-            ),
+            self.floor
+                .tile(self.player.x, self.player.y)
+                .is_some_and(Tile::is_walkable),
             "ogiltig spelarposition"
         );
         let rack_ids: HashSet<_> = self.racks.iter().map(|rack| rack.id).collect();
@@ -189,6 +194,56 @@ mod tests {
     use crate::sim::SparePart;
 
     #[test]
+    fn legacy_floor_zones_are_initialized_and_door_position_loads() {
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("dwarf-rack-zones-{}-{unique}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("save.json");
+        let world = WorldState::demo();
+        let mut save = serde_json::to_value(&world).unwrap();
+        let floor = save["floor"].as_object_mut().unwrap();
+        floor.remove("zones");
+        floor.remove("zone_defs");
+        fs::write(&path, serde_json::to_vec(&save).unwrap()).unwrap();
+        let mut loaded = WorldState::load_from_path(&path).unwrap();
+        assert_eq!(loaded.floor.zones.len(), loaded.floor.tiles.len());
+        assert!(
+            loaded
+                .floor
+                .zones
+                .iter()
+                .all(|id| *id == crate::sim::ZoneId(0))
+        );
+        assert_eq!(
+            loaded.floor.room_kind_at(4, 3),
+            crate::sim::RoomKind::ServerHall
+        );
+        loaded.floor.set_tile(4, 3, Tile::Door).unwrap();
+        loaded.save_to_path(&path).unwrap();
+        assert_eq!(
+            WorldState::load_from_path(&path).unwrap().floor.tile(4, 3),
+            Some(Tile::Door)
+        );
+        save["floor"]["zones"] = serde_json::json!([0]);
+        fs::write(&path, serde_json::to_vec(&save).unwrap()).unwrap();
+        let repaired = WorldState::load_from_path(&path).unwrap();
+        assert_eq!(repaired.floor.zones.len(), repaired.floor.tiles.len());
+        assert!(
+            repaired
+                .floor
+                .zones
+                .iter()
+                .all(|id| *id == crate::sim::ZoneId(0))
+        );
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
+
+    #[test]
     fn legacy_single_customer_port_loads_and_round_trips() {
         let unique = SystemTime::now()
             .duration_since(UNIX_EPOCH)
@@ -240,7 +295,8 @@ mod tests {
         let path = folder.join("save.json");
         let world = WorldState::demo();
         let mut save = serde_json::to_value(&world).unwrap();
-        save["floor"]["tiles"][2 * world.floor.width + 2] = serde_json::json!("RackPad");
+        save["floor"]["tiles"][2 * usize::from(world.floor.width) + 2] =
+            serde_json::json!("RackPad");
         fs::write(&path, serde_json::to_vec(&save).unwrap()).unwrap();
 
         let loaded = WorldState::load_from_path(&path).unwrap();

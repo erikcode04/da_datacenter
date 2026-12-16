@@ -7,7 +7,9 @@ mod thermal;
 mod world;
 
 pub use cables::{Cable, CableError, CableType};
-pub use floor::{Direction, FloorMap, PlayerState, Tile};
+#[allow(unused_imports)]
+pub use floor::ZoneId;
+pub use floor::{Direction, FloorMap, PlayerState, RoomKind, Tile, ZoneInfo};
 pub use maintenance::{
     InventoryEntry, InventoryItemKind, ItemCategory, PlayerGear, RepairAction, SparePart,
 };

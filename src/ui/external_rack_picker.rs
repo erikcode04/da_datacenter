@@ -167,16 +167,16 @@ fn render_map(
     } else {
         (1u16, 1u16)
     };
-    let columns = (usize::from(map.width / tile_w)).min(world.floor.width);
-    let rows = (usize::from(map.height / tile_h)).min(world.floor.height);
+    let columns = (usize::from(map.width / tile_w)).min(usize::from(world.floor.width));
+    let rows = (usize::from(map.height / tile_h)).min(usize::from(world.floor.height));
     if columns == 0 || rows == 0 {
         return;
     }
 
     let (cursor_x, cursor_y) = state.external_picker_cursor;
     let (mut origin_x, mut origin_y) = state.external_picker_viewport;
-    origin_x = origin_x.min(world.floor.width.saturating_sub(columns));
-    origin_y = origin_y.min(world.floor.height.saturating_sub(rows));
+    origin_x = origin_x.min(usize::from(world.floor.width).saturating_sub(columns));
+    origin_y = origin_y.min(usize::from(world.floor.height).saturating_sub(rows));
     if cursor_x < origin_x {
         origin_x = cursor_x;
     } else if cursor_x >= origin_x + columns {
@@ -225,6 +225,7 @@ fn render_map(
                     Some(Tile::CracUnit(_)) => "C".into(),
                     Some(Tile::CustomerDemarc) => "D".into(),
                     Some(Tile::Wall) => "#".into(),
+                    Some(Tile::Door) => "+".into(),
                     _ => " ".into(),
                 }
             };

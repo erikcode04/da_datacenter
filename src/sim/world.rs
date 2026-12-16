@@ -5,7 +5,8 @@ use super::thermal::{self, SHUTDOWN_TEMP_C, THROTTLE_TEMP_C, WARNING_TEMP_C};
 use super::{
     Cable, CableError, CableType, CoolingId, CoolingType, CoolingUnit, Direction, FiberMode,
     FloorMap, IpConfig, LinkError, LinkState, NetworkPort, NetworkSwitch, PlayerGear, PlayerState,
-    PortFormFactor, PortId, PortKind, PortVlanMode, SwitchTier, ThermalGrid, Tile, Transceiver,
+    PortFormFactor, PortId, PortKind, PortVlanMode, RoomKind, SwitchTier, ThermalGrid, Tile,
+    Transceiver, ZoneInfo,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -542,16 +543,11 @@ impl WorldState {
     }
 
     pub fn demo() -> Self {
-        let width = 20;
-        let height = 12;
-        let mut tiles = vec![Tile::Floor; width * height];
-        for y in 0..height {
-            for x in 0..width {
-                if x == 0 || y == 0 || x == width - 1 || y == height - 1 {
-                    tiles[y * width + x] = Tile::Wall;
-                }
-            }
-        }
+        let (width, height) = (20, 12);
+        let mut floor = FloorMap::new_empty(width, height, ZoneInfo::server_hall());
+        floor
+            .add_room(0, 0, width, height, ZoneInfo::server_hall())
+            .expect("demo room fits");
         for (x, y, tile) in [
             (5, 3, Tile::Rack(RackId(0))),
             (10, 3, Tile::Rack(RackId(1))),
@@ -559,9 +555,11 @@ impl WorldState {
             (2, 1, Tile::CracUnit(CoolingId(0))),
             (17, 1, Tile::CracUnit(CoolingId(1))),
         ] {
-            tiles[y * width + x] = tile;
+            floor.set_tile(x, y, tile).expect("demo objects fit");
         }
-        tiles[4 * width + 1] = Tile::CustomerDemarc;
+        floor
+            .set_tile(1, 4, Tile::CustomerDemarc)
+            .expect("demo customer fits");
         let mut racks: Vec<_> = (0..3)
             .map(|id| Rack::new(RackId(id), format!("RACK-{:02}", id + 1), 42))
             .collect();
@@ -659,11 +657,7 @@ impl WorldState {
         racks[0].slots[0] = RackSlot::BlankingPanel;
         let mut world = Self {
             tick: 0,
-            floor: FloorMap {
-                width,
-                height,
-                tiles,
-            },
+            floor,
             player: PlayerState {
                 x: 4,
                 y: 3,
@@ -919,8 +913,8 @@ impl WorldState {
         Some((
             Some(rack.id),
             u,
-            pos % self.floor.width,
-            pos / self.floor.width,
+            pos % usize::from(self.floor.width),
+            pos / usize::from(self.floor.width),
         ))
     }
 
@@ -933,8 +927,11 @@ impl WorldState {
             .tiles
             .iter()
             .position(|tile| *tile == Tile::Rack(id))?;
-        let position = (index % self.floor.width, index / self.floor.width);
-        (position.1 < self.floor.height).then_some(position)
+        let position = (
+            index % usize::from(self.floor.width),
+            index / usize::from(self.floor.width),
+        );
+        (position.1 < usize::from(self.floor.height)).then_some(position)
     }
 
     pub fn rack_at_pos(&self, x: usize, y: usize) -> Option<&Rack> {
@@ -1542,7 +1539,13 @@ impl WorldState {
     }
 
     fn update_customer_economy(&mut self) {
-        let total_kw = self.thermal.it_power_kw + self.thermal.cooling_power_kw;
+        let total_kw = self
+            .racks
+            .iter()
+            .map(|rack| rack.pdu_a.load_w + rack.pdu_b.load_w)
+            .sum::<f32>()
+            / 1000.0
+            + self.thermal.cooling_power_kw;
         self.last_power_cost_per_tick = f64::from(total_kw) * 2.5 / 3600.0;
         self.balance += self.last_revenue_per_tick - self.last_power_cost_per_tick;
     }
@@ -1550,6 +1553,34 @@ impl WorldState {
     pub fn tick(&mut self) {
         self.tick += 1;
         self.update_cable_airflow();
+        let mut rack_zones = std::collections::HashMap::new();
+        let mut hall_cooling = std::collections::HashSet::new();
+        let mut located_cooling = std::collections::HashSet::new();
+        for (index, tile) in self.floor.tiles.iter().enumerate() {
+            let width = usize::from(self.floor.width);
+            if width == 0 {
+                break;
+            }
+            let (x, y) = (index % width, index / width);
+            let zone = self.floor.zone_at(x, y);
+            let kind = zone.map_or(RoomKind::ServerHall, |zone| zone.kind);
+            match tile {
+                Tile::Rack(id) => {
+                    rack_zones.insert(*id, (kind, zone.map_or(22.0, |zone| zone.ambient_temp_c)));
+                }
+                Tile::CracUnit(id) => {
+                    located_cooling.insert(*id);
+                    if kind == RoomKind::ServerHall {
+                        hall_cooling.insert(*id);
+                    }
+                }
+                _ => {}
+            }
+        }
+        let hall_racks: std::collections::HashSet<_> = rack_zones
+            .iter()
+            .filter_map(|(id, (kind, _))| (*kind == RoomKind::ServerHall).then_some(*id))
+            .collect();
         for rack in &mut self.racks {
             let ids: Vec<_> = rack
                 .slots
@@ -1562,12 +1593,16 @@ impl WorldState {
                     _ => None,
                 })
                 .collect();
-            rack.intake_temp_c = thermal::rack_intake_temperature(
-                self.thermal.cold_aisle_temp_c,
-                rack.exhaust_temp_c,
-                &rack.slots,
-                rack.airflow_blockage,
-            );
+            rack.intake_temp_c = match rack_zones.get(&rack.id) {
+                Some((RoomKind::ServerHall, _)) => thermal::rack_intake_temperature(
+                    self.thermal.cold_aisle_temp_c,
+                    rack.exhaust_temp_c,
+                    &rack.slots,
+                    rack.airflow_blockage,
+                ),
+                Some((_, ambient)) => *ambient,
+                None => self.thermal.room_temp_c,
+            };
             rack.pdu_a.load_w = 0.0;
             rack.pdu_b.load_w = 0.0;
             for node in self.nodes.iter_mut().filter(|node| ids.contains(&node.id)) {
@@ -1710,8 +1745,13 @@ impl WorldState {
                     * 0.006
                     * (1.0 + 2.0 * rack.airflow_blockage.clamp(0.0, 1.0));
         }
-        self.thermal
-            .update(&mut self.cooling_units, &mut self.racks);
+        self.thermal.update(
+            &mut self.cooling_units,
+            &mut self.racks,
+            &hall_racks,
+            &hall_cooling,
+            &located_cooling,
+        );
         self.update_network();
         self.update_customer_contracts();
         self.update_customer_economy();
@@ -1720,7 +1760,7 @@ impl WorldState {
     pub fn try_move_player(&mut self, direction: Direction) {
         self.player.facing = direction;
         if let Some((x, y)) = direction.adjacent(self.player.x, self.player.y) {
-            if self.floor.tile(x, y) == Some(Tile::Floor) {
+            if self.floor.tile(x, y).is_some_and(Tile::is_walkable) {
                 self.player.x = x;
                 self.player.y = y;
             }
@@ -1748,7 +1788,7 @@ impl WorldState {
         let id = RackId(next);
         self.racks
             .push(Rack::new(id, format!("RACK-{number:02}"), 42));
-        self.floor.tiles[y * self.floor.width + x] = Tile::Rack(id);
+        self.floor.tiles[y * usize::from(self.floor.width) + x] = Tile::Rack(id);
         self.player_gear.racks_in_inventory -= 1;
         Ok(id)
     }
@@ -1826,7 +1866,7 @@ impl WorldState {
             .count();
         let label = rack.label.clone();
         self.racks.remove(index);
-        self.floor.tiles[y * self.floor.width + x] = Tile::Floor;
+        self.floor.tiles[y * usize::from(self.floor.width) + x] = Tile::Floor;
         self.player_gear.racks_in_inventory = count;
         self.player_gear
             .spare_parts
@@ -2040,6 +2080,32 @@ mod tests {
             None
         );
         assert_eq!(serde_json::to_value(&world).unwrap(), before);
+    }
+
+    #[test]
+    fn cables_reach_racks_beyond_original_map_width() {
+        let mut world = WorldState::demo();
+        let old = world.floor.clone();
+        let mut expanded = FloorMap::new_empty(32, 16, ZoneInfo::server_hall());
+        for y in 0..old.height {
+            for x in 0..old.width {
+                expanded.set_tile(x, y, old.tile_at(x, y).unwrap()).unwrap();
+            }
+        }
+        expanded.set_tile(15, 3, Tile::Floor).unwrap();
+        expanded.set_tile(29, 3, Tile::Rack(RackId(2))).unwrap();
+        world.floor = expanded;
+        let source = world.switches[0].ports[1].id;
+        let target = world.nodes[3].nics[0].id;
+        world.disconnect_port(target).unwrap();
+        assert_eq!(world.rack_position(RackId(2)), Some((29, 3)));
+        let distance = world
+            .can_connect_ports(source, target, CableType::MmfOm4)
+            .unwrap();
+        let (min, max) = world
+            .estimate_rack_distance_meters(source, RackId(2))
+            .unwrap();
+        assert!(distance >= min && distance <= max && distance > 20.0);
     }
 
     #[test]
@@ -2483,8 +2549,8 @@ mod tests {
         world.player.x = 4;
         world.player.y = 5;
         world.player.facing = Direction::South;
-        world.floor.tiles[6 * world.floor.width + 3] = Tile::Wall;
-        world.floor.tiles[6 * world.floor.width + 5] = Tile::Wall;
+        world.floor.tiles[6 * usize::from(world.floor.width) + 3] = Tile::Wall;
+        world.floor.tiles[6 * usize::from(world.floor.width) + 5] = Tile::Wall;
         let id = world.place_rack_in_front_of_player().unwrap();
         assert_eq!(id, RackId(3));
         assert_eq!(world.floor.tile(4, 6), Some(Tile::Rack(id)));

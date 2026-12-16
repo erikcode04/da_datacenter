@@ -694,6 +694,11 @@ impl WorldState {
             return Err(RepairError::InvalidSlot);
         }
         if let RepairAction::BlankingPanel(index) = action {
+            let fixed_ambient = self
+                .rack_position(rack_id)
+                .and_then(|(x, y)| self.floor.zone_at(x, y))
+                .filter(|zone| zone.kind != super::RoomKind::ServerHall)
+                .map(|zone| zone.ambient_temp_c);
             let rack = self
                 .racks
                 .iter_mut()
@@ -711,12 +716,14 @@ impl WorldState {
                 .ok_or(RepairError::NoSpare)?;
             self.player_gear.spare_parts.remove(spare);
             *slot = RackSlot::BlankingPanel;
-            rack.intake_temp_c = super::thermal::rack_intake_temperature(
-                self.thermal.cold_aisle_temp_c,
-                rack.exhaust_temp_c,
-                &rack.slots,
-                rack.airflow_blockage,
-            );
+            rack.intake_temp_c = fixed_ambient.unwrap_or_else(|| {
+                super::thermal::rack_intake_temperature(
+                    self.thermal.cold_aisle_temp_c,
+                    rack.exhaust_temp_c,
+                    &rack.slots,
+                    rack.airflow_blockage,
+                )
+            });
             return Ok(());
         }
         let id = self

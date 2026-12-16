@@ -1,3 +1,10 @@
+# FAS 19 (steg 1): Dynamisk karta och zoner
+
+- Golvkartan har dynamiska dimensioner, rumszoner, rumsbyggare och gångbara dörrar; den ursprungliga startkartan är oförändrad.
+- Serverhallens termik och PUE omfattar endast dess egna rack och kylenheter. Kontor och lastkaj har egna fasta rumstemperaturer.
+- Golvvyn renderar endast synliga rutor, visar zonernas golvutseende och spelarens aktuella zon.
+- Äldre sparfiler utan zondata migreras till serverhallens standardzon.
+
 # FAS 18: Kundportar och snabbkabling
 
 - Kund-demarc har flera portar med individuella länkar, IP-inställningar och portåtgärder. Äldre sparfiler med en kundport kan fortfarande laddas.

@@ -3,7 +3,8 @@ use std::time::Instant;
 use crate::{
     app::CameraState,
     sim::{
-        Direction as Facing, PowerState, RackId, SHUTDOWN_TEMP_C, Tile, WARNING_TEMP_C, WorldState,
+        Direction as Facing, PowerState, RackId, RoomKind, SHUTDOWN_TEMP_C, Tile, WARNING_TEMP_C,
+        WorldState,
     },
 };
 use ratatui::{
@@ -92,8 +93,8 @@ fn render_map(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
 
     let width = usize::from(inner.width);
     let height = usize::from(inner.height);
-    let map_width = world.floor.width.saturating_mul(TILE_WIDTH);
-    let map_height = world.floor.height.saturating_mul(TILE_HEIGHT);
+    let map_width = usize::from(world.floor.width).saturating_mul(TILE_WIDTH);
+    let map_height = usize::from(world.floor.height).saturating_mul(TILE_HEIGHT);
     let player_x = world.player.x.saturating_mul(TILE_WIDTH);
     let player_y = world.player.y.saturating_mul(TILE_HEIGHT);
     let target_x = player_x
@@ -141,48 +142,80 @@ fn render_map(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
 
     for sy in 0..height {
         for sx in 0..width {
-            let map_pos = sx
-                .checked_sub(padding_x)
-                .zip(sy.checked_sub(padding_y))
-                .map(|(x, y)| (x + offset_x, y + offset_y))
-                .filter(|&(x, y)| x < map_width && y < map_height);
             let cell = &mut buffer[(inner.x + sx as u16, inner.y + sy as u16)];
-            if let Some((mx, my)) = map_pos {
-                let tx = mx / TILE_WIDTH;
-                let ty = my / TILE_HEIGHT;
-                let px = mx % TILE_WIDTH;
-                let py = (my % TILE_HEIGHT) * 2;
-                let top = pixel(world, tx, ty, px, py, phase);
-                let bottom = pixel(world, tx, ty, px, py + 1, phase);
-                cell.set_symbol("▀").set_fg(top).set_bg(bottom);
-
-                if let Some(Tile::Rack(id)) = world.floor.tile(tx, ty) {
-                    if py == 4 && (2..5).contains(&px) {
-                        let label = rack_label(world, id);
-                        cell.set_char(label.as_bytes()[px - 2] as char)
-                            .set_fg(LIGHT_BLUE)
-                            .set_bg(RACK_BODY);
-                    }
-                }
-                if target && (tx, ty) == (world.player.x, world.player.y) {
-                    let corner = match (px, py) {
-                        (0, 0) => Some('┌'),
-                        (7, 0) => Some('┐'),
-                        (0, 6) => Some('└'),
-                        (7, 6) => Some('┘'),
-                        _ => None,
+            let color = wall_pixel(sx % 8, (sy * 2) % 8);
+            let lower = wall_pixel(sx % 8, (sy * 2 + 1) % 8);
+            cell.set_symbol("▀").set_fg(color).set_bg(lower);
+        }
+    }
+    let (x_start, x_end) = visible_tiles(
+        offset_x,
+        width.saturating_sub(padding_x),
+        TILE_WIDTH,
+        usize::from(world.floor.width),
+    );
+    let (y_start, y_end) = visible_tiles(
+        offset_y,
+        height.saturating_sub(padding_y),
+        TILE_HEIGHT,
+        usize::from(world.floor.height),
+    );
+    for ty in y_start..y_end {
+        for tx in x_start..x_end {
+            for tile_y in 0..TILE_HEIGHT {
+                for px in 0..TILE_WIDTH {
+                    let mx = tx * TILE_WIDTH + px;
+                    let my = ty * TILE_HEIGHT + tile_y;
+                    let Some(sx) = mx
+                        .checked_sub(offset_x)
+                        .and_then(|x| x.checked_add(padding_x))
+                        .filter(|x| *x < width)
+                    else {
+                        continue;
                     };
-                    if let Some(corner) = corner {
-                        cell.set_char(corner).set_fg(WARNING).set_bg(bottom);
+                    let Some(sy) = my
+                        .checked_sub(offset_y)
+                        .and_then(|y| y.checked_add(padding_y))
+                        .filter(|y| *y < height)
+                    else {
+                        continue;
+                    };
+                    let py = tile_y * 2;
+                    let cell = &mut buffer[(inner.x + sx as u16, inner.y + sy as u16)];
+                    let top = pixel(world, tx, ty, px, py, phase);
+                    let bottom = pixel(world, tx, ty, px, py + 1, phase);
+                    cell.set_symbol("▀").set_fg(top).set_bg(bottom);
+
+                    if let Some(Tile::Rack(id)) = world.floor.tile(tx, ty) {
+                        if py == 4 && (2..5).contains(&px) {
+                            let label = rack_label(world, id);
+                            cell.set_char(label.as_bytes()[px - 2] as char)
+                                .set_fg(LIGHT_BLUE)
+                                .set_bg(RACK_BODY);
+                        }
+                    }
+                    if target && (tx, ty) == (world.player.x, world.player.y) {
+                        let corner = match (px, py) {
+                            (0, 0) => Some('┌'),
+                            (7, 0) => Some('┐'),
+                            (0, 6) => Some('└'),
+                            (7, 6) => Some('┘'),
+                            _ => None,
+                        };
+                        if let Some(corner) = corner {
+                            cell.set_char(corner).set_fg(WARNING).set_bg(bottom);
+                        }
                     }
                 }
-            } else {
-                let color = wall_pixel(sx % 8, (sy * 2) % 8);
-                let lower = wall_pixel(sx % 8, (sy * 2 + 1) % 8);
-                cell.set_symbol("▀").set_fg(color).set_bg(lower);
             }
         }
     }
+}
+
+fn visible_tiles(offset: usize, extent: usize, tile_size: usize, total: usize) -> (usize, usize) {
+    let start = (offset / tile_size).min(total);
+    let end = offset.saturating_add(extent).div_ceil(tile_size).min(total);
+    (start, end.max(start))
 }
 
 fn wall_pixel(x: usize, y: usize) -> Color {
@@ -197,6 +230,23 @@ fn wall_pixel(x: usize, y: usize) -> Color {
 fn floor_pixel(world: &WorldState, x: usize, y: usize, px: usize, py: usize) -> Color {
     if px == 0 || py == 0 {
         return GROUT;
+    }
+    match world.floor.room_kind_at(x, y) {
+        RoomKind::Office => {
+            return if (x + y) % 2 == 0 {
+                Color::Rgb(84, 70, 57)
+            } else {
+                Color::Rgb(92, 77, 62)
+            };
+        }
+        RoomKind::LoadingDock => {
+            return if px == 6 && py >= 2 {
+                Color::Rgb(172, 145, 54)
+            } else {
+                Color::Rgb(76, 80, 82)
+            };
+        }
+        RoomKind::ServerHall => {}
     }
     let cold = y
         .checked_sub(1)
@@ -264,6 +314,15 @@ pub(super) fn pixel(
     }
     match tile {
         Some(Tile::Wall) => wall_pixel(px, py),
+        Some(Tile::Door) => {
+            if px == 0 || px == 7 {
+                WALL_SHADOW
+            } else if py == 3 || py == 4 {
+                Color::Rgb(159, 119, 68)
+            } else {
+                base
+            }
+        }
         Some(Tile::Rack(id)) => {
             let rows = [
                 "OOCCCCOO", "OSSSSSSO", "OSDDDDSO", "OSLLLLSO", "OSDDDDSO", "OSLLLLSO", "OSDDDDSO",
@@ -382,10 +441,24 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
         .iter()
         .filter(|rack| matches!(rack_color(world, rack.id), WARNING | ERROR))
         .count();
-    let total_power = world.thermal.it_power_kw + world.thermal.cooling_power_kw;
+    let total_power = world
+        .racks
+        .iter()
+        .map(|rack| rack.pdu_a.load_w + rack.pdu_b.load_w)
+        .sum::<f32>()
+        / 1000.0
+        + world.thermal.cooling_power_kw;
+    let zone = world.floor.zone_at(world.player.x, world.player.y);
+    let room_temp = zone
+        .filter(|zone| zone.kind != RoomKind::ServerHall)
+        .map_or(world.thermal.room_temp_c, |zone| zone.ambient_temp_c);
     let mut lines = vec![
         Line::from("OMRÅDESSTATUS"),
-        Line::from(format!("Rumstemp: {:.1}°C", world.thermal.room_temp_c)),
+        Line::from(format!("Rumstemp: {room_temp:.1}°C")),
+        Line::from(format!(
+            "ZON: {}",
+            zone.map_or("Serverhall", |zone| zone.name.as_str())
+        )),
         Line::from(format!("Total effekt: {total_power:.2} kW")),
         Line::from(format!(
             "Saldo: {:.2} kr | Netto/tick: {:+.2}",
@@ -592,6 +665,72 @@ mod tests {
     fn camera_eases_and_keeps_player_visible() {
         assert_eq!(camera_axis(20.0, 12, 31, 24, 160, 0.5), 16.0);
         assert_eq!(camera_axis(0.0, 40, 47, 24, 160, 0.1), 24.0);
+    }
+
+    #[test]
+    fn large_zoned_map_draws_only_visible_tiles_and_shows_zone() {
+        use crate::sim::{FloorMap, ZoneId, ZoneInfo};
+        let mut world = WorldState::demo();
+        let old = world.floor.clone();
+        let mut floor = FloorMap::new_empty(32, 16, ZoneInfo::server_hall());
+        for y in 0..old.height {
+            for x in 0..old.width {
+                floor.set_tile(x, y, old.tile_at(x, y).unwrap()).unwrap();
+            }
+        }
+        let office = ZoneInfo {
+            id: ZoneId(1),
+            name: "Kontor".into(),
+            kind: RoomKind::Office,
+            ambient_temp_c: 21.0,
+        };
+        floor.add_room(19, 0, 13, 12, office).unwrap();
+        floor.add_door(19, 5).unwrap();
+        world.floor = floor;
+        world.player.x = 18;
+        world.player.y = 5;
+        world.try_move_player(Facing::East);
+        assert_eq!((world.player.x, world.player.y), (19, 5));
+        world.try_move_player(Facing::East);
+        assert_eq!((world.player.x, world.player.y), (20, 5));
+        assert_ne!(
+            floor_pixel(&world, 21, 5, 3, 3),
+            floor_pixel(&world, 18, 5, 3, 3)
+        );
+        assert_ne!(
+            pixel(&world, 19, 5, 3, 3, false),
+            pixel(&world, 18, 5, 3, 3, false)
+        );
+        let mut camera = CameraState::default();
+        let mut terminal = Terminal::new(TestBackend::new(80, 24)).unwrap();
+        terminal
+            .draw(|frame| render_map(frame, frame.area(), &world, &mut camera))
+            .unwrap();
+        let (start, end) = visible_tiles(camera.x.round() as usize, 78, TILE_WIDTH, 32);
+        let (top, bottom) = visible_tiles(camera.y.round() as usize, 22, TILE_HEIGHT, 16);
+        assert!(start > 0 && end < 32);
+        assert!(end - start <= 80 / TILE_WIDTH + 2);
+        assert!(bottom - top <= 24 / TILE_HEIGHT + 2);
+        let sx = 1 + 21 * TILE_WIDTH + 3 - camera.x.round() as usize;
+        let sy = 1 + 5 * TILE_HEIGHT + 1 - camera.y.round() as usize;
+        let cell = &terminal.backend().buffer()[(sx as u16, sy as u16)];
+        assert_eq!(cell.fg, pixel(&world, 21, 5, 3, 2, false));
+        assert_eq!(cell.bg, pixel(&world, 21, 5, 3, 3, false));
+        let mut overview = Terminal::new(TestBackend::new(45, 24)).unwrap();
+        overview
+            .draw(|frame| render_overview(frame, frame.area(), &world))
+            .unwrap();
+        let buffer = overview.backend().buffer();
+        let text = (0..buffer.area.height)
+            .map(|y| {
+                (0..buffer.area.width)
+                    .map(|x| buffer[(x, y)].symbol())
+                    .collect::<String>()
+            })
+            .collect::<Vec<_>>()
+            .join("\n");
+        assert!(text.contains("ZON: Kontor"));
+        assert!(text.contains("Rumstemp: 21.0"));
     }
 
     #[test]
