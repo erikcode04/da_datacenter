@@ -7,8 +7,9 @@ use std::time::Instant;
 pub mod quick_cable;
 
 use crate::sim::{
-    CableType, CoolingId, Direction, InventoryEntry, InventoryItemKind, IpConfig, PortId,
-    PortVlanMode, RackId, RackPlaceableItem, RepairAction, SwitchId, WorldState,
+    CableType, CatalogEntry, CoolingId, Direction, InventoryEntry, InventoryItemKind, IpConfig,
+    OrderStatus, PortId, PortVlanMode, ProcurementCategory, RackId, RackPlaceableItem,
+    RepairAction, SwitchId, Tile, WorldState, catalog,
 };
 
 #[derive(Debug, Default, Clone, Copy)]
@@ -35,6 +36,8 @@ pub enum AppMode {
         switch_id: SwitchId,
     },
     CustomerInspect,
+    Procurement,
+    LoadingDock,
     Repair {
         rack_id: RackId,
         selected_node_index: usize,
@@ -220,6 +223,58 @@ pub struct CustomerUi {
     pub quick_cable: Option<quick_cable::QuickCableState>,
 }
 
+#[derive(Debug)]
+pub struct ProcurementUi {
+    pub category: usize,
+    pub selected: usize,
+    pub scroll: usize,
+    pub quantity: u32,
+    pub message: String,
+    pub tabs: Vec<(usize, Rect)>,
+    pub items: Vec<(usize, Rect)>,
+    pub order_button: Option<Rect>,
+    pub minus_button: Option<Rect>,
+    pub plus_button: Option<Rect>,
+}
+
+impl Default for ProcurementUi {
+    fn default() -> Self {
+        Self {
+            category: 0,
+            selected: 0,
+            scroll: 0,
+            quantity: 1,
+            message: String::new(),
+            tabs: Vec::new(),
+            items: Vec::new(),
+            order_button: None,
+            minus_button: None,
+            plus_button: None,
+        }
+    }
+}
+
+impl ProcurementUi {
+    pub fn entries(&self) -> Vec<&'static CatalogEntry> {
+        let category =
+            ProcurementCategory::ALL[self.category.min(ProcurementCategory::ALL.len() - 1)];
+        catalog()
+            .iter()
+            .filter(|entry| entry.category == category)
+            .collect()
+    }
+}
+
+#[derive(Debug, Default)]
+pub struct LoadingDockUi {
+    pub selected: usize,
+    pub scroll: usize,
+    pub message: String,
+    pub rows: Vec<(usize, Rect)>,
+    pub claim_button: Option<Rect>,
+    pub claim_all_button: Option<Rect>,
+}
+
 #[allow(dead_code)]
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum MountCategory {
@@ -296,6 +351,8 @@ pub struct AppState {
     pub server: ServerUi,
     pub switch_inspect: SwitchInspectUi,
     pub customer: CustomerUi,
+    pub procurement: ProcurementUi,
+    pub loading_dock: LoadingDockUi,
     pub rack_place: RackPlaceModeState,
     pub repair_selected: usize,
     pub repair_message: String,
@@ -564,7 +621,18 @@ impl AppState {
                 KeyCode::Left | KeyCode::Char('a' | 'A') => world.try_move_player(Direction::West),
                 KeyCode::Right | KeyCode::Char('d' | 'D') => world.try_move_player(Direction::East),
                 KeyCode::Char('e' | 'E') => {
-                    if world.customer_demarc_in_front() {
+                    let front = world
+                        .player
+                        .facing
+                        .adjacent(world.player.x, world.player.y)
+                        .and_then(|(x, y)| world.floor.tile(x, y));
+                    if front == Some(Tile::ProcurementTerminal) {
+                        self.procurement = ProcurementUi::default();
+                        self.mode = AppMode::Procurement;
+                    } else if front == Some(Tile::LoadingPallet) {
+                        self.loading_dock = LoadingDockUi::default();
+                        self.mode = AppMode::LoadingDock;
+                    } else if world.customer_demarc_in_front() {
                         self.customer = CustomerUi::default();
                         self.mode = AppMode::CustomerInspect;
                     } else if let Some(rack_id) = world.interactable_in_front() {
@@ -600,6 +668,103 @@ impl AppState {
                 }
                 _ => {}
             },
+            AppMode::Procurement => {
+                let count = self.procurement.entries().len();
+                match key.code {
+                    KeyCode::Esc => self.mode = AppMode::Default,
+                    KeyCode::Tab | KeyCode::BackTab => {
+                        let len = ProcurementCategory::ALL.len();
+                        self.procurement.category = if key.code == KeyCode::BackTab {
+                            (self.procurement.category + len - 1) % len
+                        } else {
+                            (self.procurement.category + 1) % len
+                        };
+                        self.procurement.selected = 0;
+                        self.procurement.scroll = 0;
+                    }
+                    KeyCode::Up | KeyCode::Char('k') if count > 0 => {
+                        self.procurement.selected = self
+                            .procurement
+                            .selected
+                            .checked_sub(1)
+                            .unwrap_or(count - 1)
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if count > 0 => {
+                        self.procurement.selected = (self.procurement.selected + 1) % count
+                    }
+                    KeyCode::Left | KeyCode::Char('-') => self.procurement.quantity = 1,
+                    KeyCode::Right | KeyCode::Char('+') => self.procurement.quantity = 5,
+                    KeyCode::Enter => {
+                        if let Some(entry) = self
+                            .procurement
+                            .entries()
+                            .get(self.procurement.selected)
+                            .copied()
+                        {
+                            self.procurement.message =
+                                match world.place_order(entry.item, self.procurement.quantity) {
+                                    Ok(id) => format!(
+                                        "Beställning #{id}: {}× {} på väg.",
+                                        self.procurement.quantity, entry.name
+                                    ),
+                                    Err(error) => format!("Kunde inte beställa: {error}"),
+                                };
+                        } else {
+                            self.procurement.message = "Ingen artikel vald.".into();
+                        }
+                    }
+                    _ => {}
+                }
+            }
+            AppMode::LoadingDock => {
+                let ready: Vec<_> = world
+                    .pending_orders
+                    .iter()
+                    .filter(|order| order.status == OrderStatus::ReadyAtDock)
+                    .map(|order| (order.order_id, order.quantity, order.item))
+                    .collect();
+                match key.code {
+                    KeyCode::Esc => self.mode = AppMode::Default,
+                    KeyCode::Up | KeyCode::Char('k') if !ready.is_empty() => {
+                        self.loading_dock.selected = self
+                            .loading_dock
+                            .selected
+                            .min(ready.len() - 1)
+                            .checked_sub(1)
+                            .unwrap_or(ready.len() - 1)
+                    }
+                    KeyCode::Down | KeyCode::Char('j') if !ready.is_empty() => {
+                        self.loading_dock.selected = (self.loading_dock.selected + 1) % ready.len()
+                    }
+                    KeyCode::Enter => {
+                        if let Some((id, quantity, item)) =
+                            ready.get(self.loading_dock.selected).copied()
+                        {
+                            self.loading_dock.message = match world.claim_ready_order(id) {
+                                Ok(()) => format!(
+                                    "Hämtade {quantity}× {} till inventariet.",
+                                    item.entry().name
+                                ),
+                                Err(error) => format!("Kunde inte hämta leveransen: {error}"),
+                            };
+                            self.loading_dock.selected = self
+                                .loading_dock
+                                .selected
+                                .min(ready.len().saturating_sub(2));
+                        } else {
+                            self.loading_dock.message = "Ingen leverans är redo.".into();
+                        }
+                    }
+                    KeyCode::Char('a' | 'A') => {
+                        self.loading_dock.message = match world.claim_all_ready_orders() {
+                            Ok(count) => format!("Hämtade {count} leveranser till inventariet."),
+                            Err(error) => error,
+                        };
+                        self.loading_dock.selected = 0;
+                    }
+                    _ => {}
+                }
+            }
             AppMode::Inspect {
                 rack_id,
                 selected_node_index,
@@ -1887,6 +2052,69 @@ impl AppState {
     }
 
     pub fn handle_mouse(&mut self, world: &mut WorldState, event: MouseEvent) {
+        if matches!(self.mode, AppMode::Procurement | AppMode::LoadingDock) {
+            let contains = |rect: Rect| {
+                event.column >= rect.x
+                    && event.column < rect.right()
+                    && event.row >= rect.y
+                    && event.row < rect.bottom()
+            };
+            let click = event.kind == MouseEventKind::Down(MouseButton::Left);
+            let hover = event.kind == MouseEventKind::Moved;
+            let mut action = None;
+            if matches!(self.mode, AppMode::Procurement) {
+                if click {
+                    if let Some((index, _)) = self
+                        .procurement
+                        .tabs
+                        .iter()
+                        .find(|(_, rect)| contains(*rect))
+                    {
+                        self.procurement.category = *index;
+                        self.procurement.selected = 0;
+                        self.procurement.scroll = 0;
+                    } else if self.procurement.order_button.is_some_and(contains) {
+                        action = Some(KeyCode::Enter);
+                    } else if self.procurement.minus_button.is_some_and(contains) {
+                        action = Some(KeyCode::Left);
+                    } else if self.procurement.plus_button.is_some_and(contains) {
+                        action = Some(KeyCode::Right);
+                    }
+                }
+                if click || hover {
+                    if let Some((index, _)) = self
+                        .procurement
+                        .items
+                        .iter()
+                        .find(|(_, rect)| contains(*rect))
+                    {
+                        self.procurement.selected = *index;
+                    }
+                }
+            } else {
+                if click {
+                    if self.loading_dock.claim_button.is_some_and(contains) {
+                        action = Some(KeyCode::Enter);
+                    } else if self.loading_dock.claim_all_button.is_some_and(contains) {
+                        action = Some(KeyCode::Char('a'));
+                    }
+                }
+                if click || hover {
+                    if let Some((index, _)) = self
+                        .loading_dock
+                        .rows
+                        .iter()
+                        .find(|(_, rect)| contains(*rect))
+                    {
+                        self.loading_dock.selected = *index;
+                    }
+                }
+            }
+            if let Some(code) = action {
+                self.handle_key(world, KeyEvent::new(code, KeyModifiers::NONE));
+            }
+            return;
+        }
         if matches!(self.mode, AppMode::CustomerInspect) {
             let contains = |rect: Rect| {
                 event.column >= rect.x

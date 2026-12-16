@@ -224,6 +224,8 @@ fn render_map(
                     Some(Tile::Rack(id)) => format!("{}", id.0 + 1),
                     Some(Tile::CracUnit(_)) => "C".into(),
                     Some(Tile::CustomerDemarc) => "D".into(),
+                    Some(Tile::ProcurementTerminal) => "T".into(),
+                    Some(Tile::LoadingPallet) => "P".into(),
                     Some(Tile::Wall) => "#".into(),
                     Some(Tile::Door) => "+".into(),
                     _ => " ".into(),

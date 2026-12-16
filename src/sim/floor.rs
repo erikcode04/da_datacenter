@@ -45,6 +45,8 @@ pub enum Tile {
     Rack(RackId),
     CracUnit(CoolingId),
     CustomerDemarc,
+    ProcurementTerminal,
+    LoadingPallet,
 }
 
 impl<'de> Deserialize<'de> for Tile {
@@ -61,6 +63,8 @@ impl<'de> Deserialize<'de> for Tile {
             Rack(RackId),
             CracUnit(CoolingId),
             CustomerDemarc,
+            ProcurementTerminal,
+            LoadingPallet,
         }
 
         Ok(match SerializedTile::deserialize(deserializer)? {
@@ -70,6 +74,8 @@ impl<'de> Deserialize<'de> for Tile {
             SerializedTile::Rack(id) => Self::Rack(id),
             SerializedTile::CracUnit(id) => Self::CracUnit(id),
             SerializedTile::CustomerDemarc => Self::CustomerDemarc,
+            SerializedTile::ProcurementTerminal => Self::ProcurementTerminal,
+            SerializedTile::LoadingPallet => Self::LoadingPallet,
         })
     }
 }
@@ -275,7 +281,6 @@ impl FloorMap {
         Ok(())
     }
 
-    #[allow(dead_code)]
     pub fn add_door(&mut self, x: u16, y: u16) -> Result<(), FloorMapError> {
         if !matches!(self.tile_at(x, y), Some(Tile::Wall | Tile::Door)) {
             return Err(FloorMapError::InvalidDoor);

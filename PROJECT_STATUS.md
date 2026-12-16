@@ -1,3 +1,10 @@
+# FAS 20: Beställningskontor och varumottagning
+
+- Demokartan har ett beställningskontor och en lastkaj öster om serverhallen, med gångbara dörrar och inspekterbara terminal- och pallrutor.
+- `E` vid terminalen öppnar katalogen. `Tab` byter kategori, pilarna väljer artikel och antal, och `Enter` beställer; flikar, rader och knappar kan även klickas.
+- Ordrar betalas vid beställning, anländer efter ett antal tick och hämtas vid pallen med `Enter` eller `A`. Leveranser och saldo sparas.
+- Äldre sparfiler laddas utan ändring av planlösningen; den nya flygeln finns i nya spel.
+
 # FAS 19 (steg 1): Dynamisk karta och zoner
 
 - Golvkartan har dynamiska dimensioner, rumszoner, rumsbyggare och gångbara dörrar; den ursprungliga startkartan är oförändrad.

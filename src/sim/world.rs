@@ -3,10 +3,10 @@ use thiserror::Error;
 
 use super::thermal::{self, SHUTDOWN_TEMP_C, THROTTLE_TEMP_C, WARNING_TEMP_C};
 use super::{
-    Cable, CableError, CableType, CoolingId, CoolingType, CoolingUnit, Direction, FiberMode,
-    FloorMap, IpConfig, LinkError, LinkState, NetworkPort, NetworkSwitch, PlayerGear, PlayerState,
-    PortFormFactor, PortId, PortKind, PortVlanMode, RoomKind, SwitchTier, ThermalGrid, Tile,
-    Transceiver, ZoneInfo,
+    Cable, CableError, CableType, CoolingId, CoolingType, CoolingUnit, DeliveryOrder, Direction,
+    FiberMode, FloorMap, IpConfig, LinkError, LinkState, NetworkPort, NetworkSwitch, PlayerGear,
+    PlayerState, PortFormFactor, PortId, PortKind, PortVlanMode, RoomKind, SwitchTier, ThermalGrid,
+    Tile, Transceiver, ZoneId, ZoneInfo,
 };
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
@@ -494,6 +494,12 @@ pub struct WorldState {
     pub customer_demarc: Option<CustomerDemarc>,
     #[serde(default)]
     pub contracts: Vec<CustomerContract>,
+    #[serde(default)]
+    pub next_order_id: u32,
+    #[serde(default)]
+    pub pending_orders: Vec<DeliveryOrder>,
+    #[serde(default)]
+    pub delivery_events: Vec<String>,
 }
 
 impl WorldState {
@@ -543,17 +549,50 @@ impl WorldState {
     }
 
     pub fn demo() -> Self {
-        let (width, height) = (20, 12);
+        let (width, height) = (28, 12);
         let mut floor = FloorMap::new_empty(width, height, ZoneInfo::server_hall());
         floor
-            .add_room(0, 0, width, height, ZoneInfo::server_hall())
+            .add_room(0, 0, 20, height, ZoneInfo::server_hall())
             .expect("demo room fits");
+        floor
+            .add_room(
+                19,
+                0,
+                9,
+                7,
+                ZoneInfo {
+                    id: ZoneId(1),
+                    name: "Beställningskontor".into(),
+                    kind: RoomKind::Office,
+                    ambient_temp_c: 21.0,
+                },
+            )
+            .expect("demo office fits");
+        floor
+            .add_room(
+                19,
+                6,
+                9,
+                6,
+                ZoneInfo {
+                    id: ZoneId(2),
+                    name: "Varumottagning".into(),
+                    kind: RoomKind::LoadingDock,
+                    ambient_temp_c: 19.0,
+                },
+            )
+            .expect("demo dock fits");
+        for (x, y) in [(19, 3), (19, 8), (23, 6)] {
+            floor.add_door(x, y).expect("demo door fits");
+        }
         for (x, y, tile) in [
             (5, 3, Tile::Rack(RackId(0))),
             (10, 3, Tile::Rack(RackId(1))),
             (15, 3, Tile::Rack(RackId(2))),
             (2, 1, Tile::CracUnit(CoolingId(0))),
             (17, 1, Tile::CracUnit(CoolingId(1))),
+            (24, 2, Tile::ProcurementTerminal),
+            (24, 9, Tile::LoadingPallet),
         ] {
             floor.set_tile(x, y, tile).expect("demo objects fit");
         }
@@ -679,6 +718,9 @@ impl WorldState {
             last_power_cost_per_tick: 0.0,
             customer_demarc: None,
             contracts: vec![],
+            next_order_id: 0,
+            pending_orders: vec![],
+            delivery_events: vec![],
         };
         let mut customer_port = NetworkPort::demo(
             PortId {
@@ -1552,6 +1594,7 @@ impl WorldState {
 
     pub fn tick(&mut self) {
         self.tick += 1;
+        self.update_deliveries();
         self.update_cable_airflow();
         let mut rack_zones = std::collections::HashMap::new();
         let mut hall_cooling = std::collections::HashSet::new();

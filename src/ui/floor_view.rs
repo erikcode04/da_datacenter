@@ -3,8 +3,8 @@ use std::time::Instant;
 use crate::{
     app::CameraState,
     sim::{
-        Direction as Facing, PowerState, RackId, RoomKind, SHUTDOWN_TEMP_C, Tile, WARNING_TEMP_C,
-        WorldState,
+        Direction as Facing, OrderStatus, PowerState, RackId, RoomKind, SHUTDOWN_TEMP_C, Tile,
+        WARNING_TEMP_C, WorldState,
     },
 };
 use ratatui::{
@@ -137,7 +137,14 @@ fn render_map(frame: &mut Frame, area: Rect, world: &WorldState, camera: &mut Ca
     let offset_y = camera.y.round() as usize;
     let padding_x = width.saturating_sub(map_width) / 2;
     let padding_y = height.saturating_sub(map_height) / 2;
-    let target = world.interactable_in_front().is_some() || world.cooling_in_front().is_some();
+    let target = world.interactable_in_front().is_some()
+        || world.cooling_in_front().is_some()
+        || world
+            .player
+            .facing
+            .adjacent(world.player.x, world.player.y)
+            .and_then(|(x, y)| world.floor.tile(x, y))
+            .is_some_and(|tile| matches!(tile, Tile::ProcurementTerminal | Tile::LoadingPallet));
     let buffer = frame.buffer_mut();
 
     for sy in 0..height {
@@ -323,6 +330,44 @@ pub(super) fn pixel(
                 base
             }
         }
+        Some(Tile::ProcurementTerminal) => {
+            let rows = [
+                "........", ".OOOOOO.", ".OCCCCO.", ".OCCCCO.", "..OBBO..", ".OOOOOO.", ".O....O.",
+                ".O....O.",
+            ];
+            match rows[py].as_bytes()[px] {
+                b'O' => OUTLINE,
+                b'C' => CYAN,
+                b'B' => Color::Rgb(106, 73, 47),
+                _ => base,
+            }
+        }
+        Some(Tile::LoadingPallet) => {
+            let ready = world
+                .pending_orders
+                .iter()
+                .any(|order| order.status == OrderStatus::ReadyAtDock);
+            let rows = if ready {
+                [
+                    "........", "..OOO...", ".OBBBOO.", ".OBBBOB.", ".OBBBOB.", ".OOOOOO.",
+                    ".WWLWWW.", ".O.O.O..",
+                ]
+            } else {
+                [
+                    "........", "........", "........", "........", "........", ".OOOOOO.",
+                    ".WWLWWW.", ".O.O.O..",
+                ]
+            };
+            match rows[py].as_bytes()[px] {
+                b'O' => OUTLINE,
+                b'B' => Color::Rgb(157, 111, 62),
+                b'W' => Color::Rgb(126, 87, 47),
+                b'L' if ready && phase => GOOD,
+                b'L' if ready => Color::Rgb(43, 110, 63),
+                b'L' => Color::Rgb(68, 74, 61),
+                _ => base,
+            }
+        }
         Some(Tile::Rack(id)) => {
             let rows = [
                 "OOCCCCOO", "OSSSSSSO", "OSDDDDSO", "OSLLLLSO", "OSDDDDSO", "OSLLLLSO", "OSDDDDSO",
@@ -487,6 +532,36 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
         Line::from(""),
         Line::from("FRAMFÖR DIG"),
     ];
+    let ready = world
+        .pending_orders
+        .iter()
+        .filter(|order| order.status == OrderStatus::ReadyAtDock)
+        .count();
+    let transit: Vec<_> = world
+        .pending_orders
+        .iter()
+        .filter(|order| order.status == OrderStatus::InTransit)
+        .collect();
+    if ready > 0 {
+        lines.insert(
+            1,
+            Line::styled(
+                format!("LEVERANS: {ready} redo vid lastkaj!"),
+                Style::default().fg(Color::Green),
+            ),
+        );
+    } else if let Some(next) = transit.iter().map(|order| order.ticks_remaining).min() {
+        lines.insert(
+            1,
+            Line::from(format!("LEVERANS: {} på väg ({next}s)", transit.len())),
+        );
+    }
+    if let Some(event) = world.delivery_events.last() {
+        lines.insert(
+            2,
+            Line::styled(event.as_str(), Style::default().fg(Color::Green)),
+        );
+    }
     let in_front = world
         .player
         .facing
@@ -573,6 +648,20 @@ fn render_overview(frame: &mut Frame, area: Rect, world: &WorldState) {
             lines.push(Line::styled(
                 "[E] Inspektera kund & kontrakt",
                 Style::default().fg(WARNING).add_modifier(Modifier::BOLD),
+            ));
+        }
+        Some(Tile::ProcurementTerminal) => {
+            lines.push(Line::from("INKÖPSTERMINAL"));
+            lines.push(Line::styled(
+                "[E] Öppna beställningskatalog",
+                Style::default().fg(WARNING),
+            ));
+        }
+        Some(Tile::LoadingPallet) => {
+            lines.push(Line::from("VARUMOTTAGNING"));
+            lines.push(Line::styled(
+                format!("[E] Hämta leveranser ({ready} st redo)"),
+                Style::default().fg(WARNING),
             ));
         }
         _ => lines.push(Line::from("Inget objekt")),

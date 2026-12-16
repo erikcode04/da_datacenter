@@ -5,7 +5,9 @@ mod floor_view;
 mod inventory_view;
 pub mod item_sprites;
 mod layout;
+mod loading_dock_view;
 mod network_view;
+mod procurement_view;
 mod quick_cable_view;
 mod rack_view;
 mod repair_view;
@@ -76,6 +78,12 @@ pub fn draw(frame: &mut Frame, world: &WorldState, app: &mut AppState) {
         }
         AppMode::Network { .. } => network_view::render(frame, frame.area(), world, &app.network),
         AppMode::Inventory => inventory_view::render(frame, frame.area(), world, app),
+        AppMode::Procurement => {
+            procurement_view::render(frame, frame.area(), world, &mut app.procurement)
+        }
+        AppMode::LoadingDock => {
+            loading_dock_view::render(frame, frame.area(), world, &mut app.loading_dock)
+        }
         AppMode::Server {
             rack_id,
             selected_node_index,
@@ -328,6 +336,119 @@ mod tests {
         for (width, height) in [(1, 1), (12, 4), (40, 10)] {
             let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
             small.draw(|frame| draw(frame, &world, &mut app)).unwrap();
+        }
+    }
+
+    #[test]
+    fn procurement_and_dock_support_mouse_keyboard_and_small_screens() {
+        use crate::sim::{CableType, Direction, OrderStatus};
+        use crossterm::event::{
+            KeyCode, KeyEvent, KeyModifiers, MouseButton, MouseEvent, MouseEventKind,
+        };
+        let mut world = WorldState::demo();
+        world.player.x = 24;
+        world.player.y = 3;
+        world.player.facing = Direction::North;
+        let mut app = AppState::default();
+        let key = |code| KeyEvent::new(code, KeyModifiers::NONE);
+        let click = |rect: Rect| MouseEvent {
+            kind: MouseEventKind::Down(MouseButton::Left),
+            column: rect.x,
+            row: rect.y,
+            modifiers: KeyModifiers::NONE,
+        };
+        app.handle_key(&mut world, key(KeyCode::Char('e')));
+        assert!(matches!(app.mode, AppMode::Procurement));
+        let mut terminal = Terminal::new(TestBackend::new(120, 40)).unwrap();
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("BESTÄLLNINGSKONTOR"));
+        let tab = app
+            .procurement
+            .tabs
+            .iter()
+            .find(|(index, _)| *index == 3)
+            .unwrap()
+            .1;
+        app.handle_mouse(&mut world, click(tab));
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let index = app
+            .procurement
+            .entries()
+            .iter()
+            .position(|entry| entry.name == "MMF OM4")
+            .unwrap();
+        let row = app
+            .procurement
+            .items
+            .iter()
+            .find(|(item, _)| *item == index)
+            .unwrap()
+            .1;
+        app.handle_mouse(&mut world, click(row));
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("MMF OM4"));
+        let plus = app.procurement.plus_button.unwrap();
+        app.handle_mouse(&mut world, click(plus));
+        assert_eq!(app.procurement.quantity, 5);
+        let money = world.balance;
+        let order_button = app.procurement.order_button.unwrap();
+        app.handle_mouse(&mut world, click(order_button));
+        assert_eq!(world.balance, money - 800.0);
+        assert_eq!(world.pending_orders.len(), 1);
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("Anländer om 8s"));
+        let empty = floor_view::pixel(&world, 24, 9, 3, 6, true);
+        for _ in 0..8 {
+            world.tick();
+        }
+        assert_eq!(world.pending_orders[0].status, OrderStatus::ReadyAtDock);
+        assert_ne!(floor_view::pixel(&world, 24, 9, 3, 6, true), empty);
+        app.handle_key(&mut world, key(KeyCode::Esc));
+        world.player.x = 24;
+        world.player.y = 8;
+        world.player.facing = Direction::South;
+        app.handle_key(&mut world, key(KeyCode::Char('e')));
+        assert!(matches!(app.mode, AppMode::LoadingDock));
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        assert!(screen(&terminal).contains("REDO ATT HÄMTA"));
+        let stock = world.player_gear.count_cables(CableType::MmfOm4);
+        let claim = app.loading_dock.claim_button.unwrap();
+        app.handle_mouse(&mut world, click(claim));
+        assert_eq!(world.player_gear.count_cables(CableType::MmfOm4), stock + 5);
+        assert!(app.loading_dock.message.contains("Hämtade 5"));
+        assert!(world.pending_orders.is_empty());
+        world
+            .place_order(crate::sim::CatalogItemKind::CoolingFan, 1)
+            .unwrap();
+        world
+            .place_order(crate::sim::CatalogItemKind::Cable(CableType::Cat6A), 1)
+            .unwrap();
+        for _ in 0..8 {
+            world.tick();
+        }
+        terminal
+            .draw(|frame| draw(frame, &world, &mut app))
+            .unwrap();
+        let all = app.loading_dock.claim_all_button.unwrap();
+        app.handle_mouse(&mut world, click(all));
+        assert!(world.pending_orders.is_empty());
+        assert!(app.loading_dock.message.contains("Hämtade 2 leveranser"));
+        for mode in [AppMode::Procurement, AppMode::LoadingDock] {
+            app.mode = mode;
+            for (width, height) in [(1, 1), (25, 8), (80, 24)] {
+                let mut small = Terminal::new(TestBackend::new(width, height)).unwrap();
+                small.draw(|frame| draw(frame, &world, &mut app)).unwrap();
+            }
         }
     }
 

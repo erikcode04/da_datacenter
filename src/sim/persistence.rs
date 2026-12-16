@@ -108,6 +108,21 @@ impl WorldState {
             "ogiltig golvkarta"
         );
         self.floor.validate_zones().context("ogiltiga golvzoner")?;
+        let mut order_ids = HashSet::new();
+        for order in &self.pending_orders {
+            ensure!(
+                order_ids.insert(order.order_id)
+                    && order.order_id < self.next_order_id
+                    && order.quantity > 0
+                    && order.total_cost.is_finite()
+                    && order.total_cost > 0.0
+                    && match order.status {
+                        super::OrderStatus::InTransit => order.ticks_remaining > 0,
+                        super::OrderStatus::ReadyAtDock => order.ticks_remaining == 0,
+                    },
+                "ogiltig beställning"
+            );
+        }
         ensure!(
             self.floor
                 .tile(self.player.x, self.player.y)
@@ -192,6 +207,79 @@ impl WorldState {
 mod tests {
     use super::*;
     use crate::sim::SparePart;
+
+    #[test]
+    fn orders_and_new_tiles_survive_save_and_old_saves_still_load() {
+        use crate::sim::{CableType, CatalogItemKind, FloorMap, OrderStatus, ZoneInfo};
+        let unique = SystemTime::now()
+            .duration_since(UNIX_EPOCH)
+            .unwrap()
+            .as_nanos();
+        let folder =
+            std::env::temp_dir().join(format!("dwarf-rack-orders-{}-{unique}", std::process::id()));
+        fs::create_dir(&folder).unwrap();
+        let path = folder.join("save.json");
+        let mut world = WorldState::demo();
+        let id = world
+            .place_order(CatalogItemKind::Cable(CableType::MmfOm4), 2)
+            .unwrap();
+        for _ in 0..3 {
+            world.tick();
+        }
+        world.save_to_path(&path).unwrap();
+        let mut loaded = WorldState::load_from_path(&path).unwrap();
+        assert_eq!(loaded.pending_orders[0].order_id, id);
+        assert_eq!(loaded.pending_orders[0].ticks_remaining, 5);
+        assert_eq!(loaded.floor.tile(24, 2), Some(Tile::ProcurementTerminal));
+        assert_eq!(loaded.floor.tile(24, 9), Some(Tile::LoadingPallet));
+        for _ in 0..5 {
+            loaded.tick();
+        }
+        assert_eq!(loaded.pending_orders[0].status, OrderStatus::ReadyAtDock);
+        loaded.save_to_path(&path).unwrap();
+        let mut restored = WorldState::load_from_path(&path).unwrap();
+        restored.claim_ready_order(id).unwrap();
+        assert!(restored.pending_orders.is_empty());
+        restored
+            .place_order(
+                CatalogItemKind::Server1U(crate::sim::ServerRole::Compute),
+                1,
+            )
+            .unwrap();
+        restored
+            .place_order(CatalogItemKind::SwitchLeafToR, 1)
+            .unwrap();
+        for _ in 0..12 {
+            restored.tick();
+        }
+        assert_eq!(restored.claim_all_ready_orders().unwrap(), 2);
+        restored.save_to_path(&path).unwrap();
+        let persisted = WorldState::load_from_path(&path).unwrap();
+        assert_eq!(persisted.player_gear.loose_servers.len(), 2);
+        assert_eq!(persisted.player_gear.loose_switches.len(), 2);
+
+        let mut old = FloorMap::new_empty(20, 12, ZoneInfo::server_hall());
+        for y in 0..12 {
+            for x in 0..20 {
+                old.set_tile(x, y, world.floor.tile_at(x, y).unwrap())
+                    .unwrap();
+            }
+        }
+        old.set_tile(19, 3, Tile::Wall).unwrap();
+        old.set_tile(19, 8, Tile::Wall).unwrap();
+        world.floor = old;
+        let mut legacy = serde_json::to_value(&world).unwrap();
+        let object = legacy.as_object_mut().unwrap();
+        object.remove("next_order_id");
+        object.remove("pending_orders");
+        object.remove("delivery_events");
+        fs::write(&path, serde_json::to_vec(&legacy).unwrap()).unwrap();
+        let loaded = WorldState::load_from_path(&path).unwrap();
+        assert!(loaded.pending_orders.is_empty());
+        assert_eq!(loaded.floor.width, 20);
+        fs::remove_file(path).unwrap();
+        fs::remove_dir(folder).unwrap();
+    }
 
     #[test]
     fn legacy_floor_zones_are_initialized_and_door_position_loads() {
